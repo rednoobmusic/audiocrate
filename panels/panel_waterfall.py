@@ -540,6 +540,12 @@ class WaterfallWidget(QWidget):
         self._last_t = time.perf_counter()
         self._last_pos = -1
         self._last_paint = 0.0                            # for V-Sync pacing
+        # The next frame is one timer that is started, never a new one for every paint: a paint that something else asked
+        # for (a restyle, an expose) would otherwise leave a second chain of frames running beside the first, and the
+        # picture was drawn twice as often, and slowed everything else down, until the chains happened to meet.
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setSingleShot(True)
+        self._frame_timer.timeout.connect(self.update)
         self._marker = False
 
         self.setMinimumSize(64, 40)
@@ -1089,11 +1095,13 @@ class WaterfallWidget(QWidget):
         scr = self.screen()
         rate = max(24.0, scr.refreshRate() if scr is not None else 60.0)
         gap = max(0.98 / rate, power.frame_ms(0) / 1000.0)
+        if self._frame_timer.isActive():
+            return                                       # the next frame is already on its way
         wait = self._last_paint + gap - time.perf_counter()
         if wait <= 0.0005:
             self.update()
         else:
-            QTimer.singleShot(int(wait * 1000), self.update)
+            self._frame_timer.start(int(wait * 1000))
 
     def _paint_waterfall(self, p: QPainter, plot: QRectF):
         cols, rows = self._img_size
