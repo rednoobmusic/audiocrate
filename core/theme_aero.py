@@ -207,7 +207,6 @@ QPushButton {{
     border: 1px solid {border_hi};
     border-radius: 6px;
     padding: 5px 14px;
-    min-width: 28px;
     font-weight: 500;
 }}
 QPushButton:hover {{

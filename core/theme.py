@@ -74,7 +74,6 @@ QPushButton {{
     border: 1px solid {border};
     border-radius: {r}px;
     padding: 5px 12px;
-    min-width: 28px;
 }}
 QPushButton:hover {{ background: {accent_d}; border-color: {accent}; }}
 QPushButton:pressed {{ background: {accent}; }}

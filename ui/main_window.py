@@ -1385,17 +1385,44 @@ class MainWindow(QMainWindow):
         Library mode buttons, EQ bypass, Milkdrop toggles, and any later toggle."""
         from PySide6.QtWidgets import QPushButton
         use_system = self._using_system_look()
+        buttons = [b for b in self.findChildren(QPushButton) if b.isCheckable()]
         if use_system:
             pal = self.palette()
             bg = pal.highlight().color().name()
             fg = pal.highlightedText().color().name()
-            ss = ("QPushButton:checked{background:%s;border:1px solid %s;color:%s;}"
-                  "QPushButton:checked:hover{background:%s;}" % (bg, bg, fg, bg))
+            pads: dict = {}
+            for b in buttons:
+                # A rule with a border makes Qt drop the native padding of the button while it is checked, so that a
+                # checked button was narrower and lower than the same button unchecked. The padding is put back.
+                ph, pv = self._native_padding(b, pads)
+                b.setStyleSheet("QPushButton:checked{background:%s;border:1px solid %s;color:%s;padding:%dpx %dpx;}"
+                                "QPushButton:checked:hover{background:%s;}" % (bg, bg, fg, pv, ph, bg))
         else:
-            ss = ""   # app/art theme: the global QSS already styles :checked
-        for b in self.findChildren(QPushButton):
-            if b.isCheckable():
-                b.setStyleSheet(ss)
+            for b in buttons:
+                b.setStyleSheet("")   # app/art theme: the global QSS already styles :checked
+
+    @staticmethod
+    def _native_padding(b, cache: dict) -> tuple[int, int]:
+        """(across, down) the padding a button of this look has on each side of its text, less the 1px border that
+        replaces it, measured on two twins of the button: one plain and one with the checked rule and no padding."""
+        from PySide6.QtWidgets import QPushButton
+        key = (b.text(), b.font().key(), b.iconSize().width(), b.icon().isNull())
+        if key not in cache:
+            plain = QPushButton(b.text(), b.parentWidget())
+            ruled = QPushButton(b.text(), b.parentWidget())
+            for t in (plain, ruled):
+                t.setFont(b.font())
+                t.setIcon(b.icon())
+                t.setIconSize(b.iconSize())
+                t.hide()
+            ruled.setCheckable(True)
+            ruled.setChecked(True)
+            ruled.setStyleSheet("QPushButton:checked{border:1px solid black;padding:0px 0px;}")
+            a, c = plain.sizeHint(), ruled.sizeHint()
+            for t in (plain, ruled):
+                t.deleteLater()
+            cache[key] = (max(0, (a.width() - c.width()) // 2), max(0, (a.height() - c.height()) // 2))
+        return cache[key]
 
     def _build_ui(self):
         self._viz   = VisualizerWidget(self._analyzer, self._player)

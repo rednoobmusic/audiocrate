@@ -5,6 +5,10 @@
 ### Changed
 - A change of album art colours no longer freezes the window. The panels take the new colours a few at a time with a pause of two frames in between, the cheap ones first, so the visualizers keep moving and the cover finishes its fade, where all of them were styled in one piece before. In a test with a full layout and 13 songs with covers of different colours that was one stall of 140 to 290 ms for each song and is one of 45 to 65 ms now, and the stalls added up to 2.1 seconds over the run against 3.5 before. The colours of the visualizers, the oscilloscope, the waveform, the EQ curve and the Now Playing glow fade from the old album's to the new one's in about a quarter of a second, as the cover does. A style sheet cannot be blended, so the panels themselves switch one after the other. The new colours also start 100 ms after the song changes instead of 220, about when the new cover starts to fade in.
 
+### Fixed
+- Buttons became tiny after a song with no usable cover came on under the system look: the shuffle button, the other toggles of the Controls panel, and every button of the video strip shrank to the width of their symbol. The sheet of the app themes gave every button a minimum width of 28 pixels, and when a sheet that sets a size is taken off, Qt also drops the size a widget had been given in code (a fixed width, here) and does not put it back. The sheet does not set a size now, which no button needed. A checked button was also narrower and lower than it was unchecked under the system look, and is the same size now.
+- The waterfall and the oscilloscope drew twice as many frames after anything else made them repaint, a restyle among them, and kept doing it for a while, which slowed down the rest of the window. Each paint started the next frame with a new timer, so that a paint nobody had asked for started a second chain of frames beside the first. The next frame is one timer now.
+
 ## 1.8.0 (2026-11-04)
 
 ### Added
