@@ -1,5 +1,10 @@
 # AudioCrate changelog
 
+## Unreleased
+
+### Changed
+- A change of album art colours no longer freezes the window. The panels take the new colours a few at a time with a pause of two frames in between, the cheap ones first, so the visualizers keep moving and the cover finishes its fade, where all of them were styled in one piece before. In a test with a full layout and 13 songs with covers of different colours that was one stall of 140 to 290 ms for each song and is one of 45 to 65 ms now, and the stalls added up to 2.1 seconds over the run against 3.5 before. The colours of the visualizers, the oscilloscope, the waveform, the EQ curve and the Now Playing glow fade from the old album's to the new one's in about a quarter of a second, as the cover does. A style sheet cannot be blended, so the panels themselves switch one after the other. The new colours also start 100 ms after the song changes instead of 220, about when the new cover starts to fade in.
+
 ## 1.8.0 (2026-11-04)
 
 ### Added

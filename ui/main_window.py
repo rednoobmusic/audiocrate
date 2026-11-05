@@ -1,6 +1,7 @@
 from __future__ import annotations
 import contextlib
 import json
+import time
 import base64
 import sys
 from pathlib import Path
@@ -10,10 +11,14 @@ from PySide6.QtWidgets import (
     QMainWindow, QDockWidget, QStatusBar, QFileDialog, QWidget,
     QHBoxLayout, QVBoxLayout, QFrame, QLabel, QPushButton, QSizePolicy, QApplication, QMenu, QDialog, QTabBar,
 )
-from PySide6.QtCore import Qt, QByteArray, QEvent, Signal, QTimer, QUrl
+from PySide6.QtCore import Qt, QByteArray, QEasingCurve, QEvent, Signal, QTimer, QUrl, QVariantAnimation
 from PySide6.QtGui  import QColor, QPainter, QPainterPath, QAction
 import icon_font
 from video_view import make_video_widget
+
+TURN_MS = 10          # how long one turn of the event loop styles panels for the art theme (see _restyle_panels)
+TURN_GAP_MS = 30      # and the pause after it, which is two frames of the visualizers
+FADE_MS = 280         # how long the painted widgets take to change colour with the art
 
 _STATE_FILE = plat_paths.config_dir() / "ui_state.json"
 
@@ -358,9 +363,13 @@ class MainWindow(QMainWindow):
         self._art_bg         = None    # window background while panels carry an art sheet
         self._stale_panels   = set()   # hidden panels, restyled when they are first shown
         self._pending_art    = None    # (path, palette) waiting out the settle delay
+        # what a panel's last restyle took in ms, so that the cheap ones go first (the three big ones are known from the start)
+        self._panel_cost     = {"QDockWidget:Online": 40.0, "QDockWidget:Settings": 25.0, "QDockWidget:DSP": 17.0}
+        self._shown_palette  = None    # the colours the painted widgets (visualizers, waveform...) show right now
+        self._accent_fade    = None    # the animation that carries them from one palette to the next
         self._art_timer      = QTimer(self)
         self._art_timer.setSingleShot(True)
-        self._art_timer.setInterval(220)
+        self._art_timer.setInterval(100)       # about when the new cover starts to fade in
         self._art_timer.timeout.connect(self._commit_art_palette)
         self._last_browse_dir = str(Path.home())
         self._convert_dlg = None
@@ -1027,49 +1036,57 @@ class MainWindow(QMainWindow):
     def _restyle_panels(self, qss: str, palette: dict | None, on_done=None):
         """Switch the album-art theme without freezing the window.
 
-        A QApplication-wide setStyleSheet re-polishes every widget in one call:
-        about 200 ms here, all on the GUI thread, which also holds the GIL, so the
-        audio feed thread stalls with it. A track change does that whenever the art
-        colours change. Instead each top-level panel gets the sheet on its own, and
-        a panel nobody can see waits until it is shown. The result matches the
-        app-wide sheet pixel for pixel, except the window's own background, which
-        event() draws below.
+        A QApplication-wide setStyleSheet re-polishes every widget in one call: about 200 ms here, all on the GUI
+        thread, which also holds the GIL, so the audio feed thread stalls with it. Instead each top-level panel gets
+        the sheet on its own, and a panel nobody can see waits until it is shown. The result matches the app-wide
+        sheet pixel for pixel, except the window's own background, which event() draws below.
 
-        Repaints are held until every panel has its sheet, then happen once, so
-        the window never shows some panels in the old colours and some in the
-        new. on_done runs at that moment. It is one pass and not a few panels per
-        event-loop turn: nothing repaints in between anyway, and every turn waits
-        behind the visualizers' frames, which stretched a 100 ms job to half a second."""
+        The panels are not all done in one go either. A restyle of the visible ones took 150 to 250 ms in one piece,
+        which froze the visualizers and stopped the cover from fading in the middle of its fade. Each turn of the
+        event loop now styles panels for about TURN_MS and then lets the window draw and answer, cheap panels first
+        (what a panel took last time is remembered), so that the biggest freeze is the biggest single panel, about
+        40 ms, and the change runs through the window in a fraction of a second. on_done runs after the last panel."""
         self._panel_qss = qss
         self._panel_gen += 1
         gen = self._panel_gen
         self._art_bg = QColor(palette["bg"]) if palette else None
         panels = [c for c in self.children() if isinstance(c, QWidget)]
         self._stale_panels = {c for c in panels if not c.isVisible()}
-        todo = iter([c for c in panels if c not in self._stale_panels])
-        self.setUpdatesEnabled(False)
 
-        def finish():
-            if _qt_valid(self):
-                self.setUpdatesEnabled(True)
+        def key(c):
+            return "%s:%s" % (type(c).__name__, c.windowTitle() or c.objectName())
+
+        todo = iter(sorted((c for c in panels if c not in self._stale_panels), key=lambda c: self._panel_cost.get(key(c), 0.0)))
+        self.update()                                     # the strips between the docks take the new colour at once
+
+        def turn():
+            if gen != self._panel_gen or not _qt_valid(self):
+                return                                    # a newer palette took over
+            done = False
+            try:
+                with self._quiet():
+                    t0 = time.perf_counter()
+                    for c in todo:
+                        if _qt_valid(c):
+                            t = time.perf_counter()
+                            c.setStyleSheet(qss)
+                            self._panel_cost[key(c)] = (time.perf_counter() - t) * 1000.0
+                            if (time.perf_counter() - t0) * 1000.0 >= TURN_MS:
+                                break
+                    else:
+                        done = True
+            except Exception:
+                from applog import log
+                log.exception("restyle failed")
+                done = True
+            if not done:
+                QTimer.singleShot(TURN_GAP_MS, turn)
+            elif _qt_valid(self):
                 self.update()
                 if on_done is not None:
                     on_done()
 
-        def step():
-            if gen != self._panel_gen or not _qt_valid(self):
-                return                                    # a newer palette took over
-            try:
-                with self._quiet():
-                    for c in todo:
-                        if _qt_valid(c):
-                            c.setStyleSheet(qss)
-            except Exception:
-                from applog import log
-                log.exception("restyle failed")           # and never leave repaints off
-            finish()
-
-        step()
+        turn()
 
     @contextlib.contextmanager
     def _quiet(self):
@@ -1224,20 +1241,66 @@ class MainWindow(QMainWindow):
             self._reapply_qss()
             self._canvas_accents(None)
             return
+        old_palette = self._shown_palette
+        fade = old_palette is not None and palette is not None and anim.enabled()
+        if fade:
+            self._fade_accents(old_palette, palette)      # the painted widgets change colour as the cover fades in
         self._restyle_panels(self._make_qss(palette), palette,
-                             lambda: (self._canvas_accents(palette), self._restyle_toggle_buttons()))
+                             lambda: ((None if fade else self._canvas_accents(palette)), self._restyle_toggle_buttons()))
 
-    def _canvas_accents(self, palette):
+    @staticmethod
+    def _blend_palette(a: dict, b: dict, t: float) -> dict:
+        """The palette t of the way from a to b: every colour in it on its own, in RGB."""
+        out = {}
+        for k, hb in b.items():
+            ha = a.get(k)
+            if not (isinstance(ha, str) and isinstance(hb, str) and ha.startswith("#") and hb.startswith("#")):
+                out[k] = hb
+                continue
+            ca, cb = QColor(ha), QColor(hb)
+            out[k] = QColor(round(ca.red() + (cb.red() - ca.red()) * t),
+                            round(ca.green() + (cb.green() - ca.green()) * t),
+                            round(ca.blue() + (cb.blue() - ca.blue()) * t)).name()
+        return out
+
+    def _fade_accents(self, old: dict, new: dict):
+        """Carry the painted widgets from one palette to the next over FADE_MS, as the cover does with its picture.
+        A style sheet cannot be blended, the panels take theirs in _restyle_panels, but a visualizer, the waveform
+        or the EQ curve draws with a colour it is handed and can be given every step of the way. The lighting
+        (hardware, one write a change) is set once, at the end."""
+        if self._accent_fade is not None:
+            self._accent_fade.stop()
+        a = QVariantAnimation(self)
+        a.setStartValue(0.0)
+        a.setEndValue(1.0)
+        a.setDuration(FADE_MS)
+        a.setEasingCurve(QEasingCurve(QEasingCurve.OutCubic))
+        last = [0.0]
+
+        def step(v):
+            now = time.perf_counter()
+            if v < 1.0 and now - last[0] < 0.030:
+                return                                   # about 30 steps a second is as smooth as a colour change needs
+            last[0] = now
+            self._canvas_accents(self._blend_palette(old, new, v) if v < 1.0 else new, rgb=v >= 1.0, waterfall=v >= 1.0)
+        a.valueChanged.connect(step)
+        self._accent_fade = a
+        a.start()
+
+    def _canvas_accents(self, palette, rgb: bool = True, waterfall: bool = True):
         """The widgets that draw their own colours switch in the same instant the
         restyled panels appear, not before (the EQ curve was turning the new colour
         while half the window still showed the old one)."""
-        self._rgb.set_accent(palette, self._settings.get("accent_color", "#8040c8"))
+        self._shown_palette = palette
+        if rgb:
+            self._rgb.set_accent(palette, self._settings.get("accent_color", "#8040c8"))
         self._viz.set_accent(palette)
         self._osc.set_accent(palette)
         self._controls._wf.set_accent(palette)
         self._eq_panel.set_accent(palette)
         self._dsp_panel.set_accent(palette)
-        self._waterfall.set_accent(palette)
+        if waterfall:
+            self._waterfall.set_accent(palette)       # a repaint of it is a 40 ms job: once, not in every step of a fade
         self._online.set_accent(palette)
         # built later than this handler is connected, so it may not exist yet
         np = getattr(self, "_np_widget", None)
@@ -1657,6 +1720,9 @@ class MainWindow(QMainWindow):
     def _on_appearance_changed(self, d: dict):
         self._art_color_on = d.get("art_color_theme", False)
         if not self._art_color_on:
+            self._shown_palette = None
+            if self._accent_fade is not None:
+                self._accent_fade.stop()
             self._rgb.set_accent(None, self._settings.get("accent_color", "#8040c8"))
             self._viz.set_accent(None)
             self._osc.set_accent(None)
