@@ -13,6 +13,7 @@ were paired.
 3. The phone is listed under *Paired phones*. **Remove** forgets it: its token stops working at once.
 
 A firewall has to let the phone reach TCP and UDP port 8745 from the home network. The sync window offers an "Allow phones on my network" button when it detects ufw, firewalld or Windows Firewall, and asks for the password the usual way (polkit on Linux, the UAC prompt on Windows). By hand, with ufw: `sudo ufw allow from 192.168.0.0/16 to any port 8745`. The Arch package also installs a ufw profile and a firewalld service called audiocrate.
+If the port is taken, the next free one up to 8754 is used and the
 phone is told which in the answer to its broadcast. A phone that cannot find the computer can be given its address by hand
 (`http://<address>:<port>`).
 
