@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import cli_render
+import adb_phone
 import converter as cv
 import discs
 import idevice
@@ -42,7 +43,7 @@ from audio_files import (CHIP_EXTS, FAT_32_FS, Cancelled as _Cancelled, _norm, _
                          read_mounts, read_tags, run_ffmpeg, run_until_cancel, unique_name)
 from ffmpeg_util import ffmpeg_path
 from plat_proc import kill_tree as kill_group
-from player import AUDIO_EXTS, extract_art
+from player import AUDIO_EXTS, VIDEO_EXTS, extract_art
 from PySide6.QtCore import QObject, QTimer, Signal
 
 GLYPH = {'usb': '\U000f129e', 'sd': '\U000f0479', 'disk': '\U000f02ca', 'ipod': '\U000f0c91',
@@ -799,6 +800,7 @@ class DeviceMonitor(QObject):
         self._lock = threading.Lock()
         self._pairing: dict = {}
         self._phones: dict = {}
+        self._androids: dict = {}               # adb serial -> what the phone said about itself, kept for 30 s
         self.roots_file = Path(roots_file or plat_paths.config_dir() / 'device_roots.json')
         self._roots: dict | None = None            # device id -> the folder to read, '.' for the whole drive
         self._cd_info: dict = {}                  # (drive, media) -> {'free': bytes of room on a blank disc, 'at'}
@@ -893,7 +895,8 @@ class DeviceMonitor(QObject):
                     entries = self._backend.snapshot()
             devices, by_id = self._build(entries)
             # phones are looked for while the panel is shown, and kept as they were while it is hidden
-            devices += self._phone_devices() if self._active else [d for d in self._devices if d.kind == 'iphone']
+            devices += (self._phone_devices() + self._android_devices() if self._active
+                        else [d for d in self._devices if d.kind in ('iphone', 'android')])
             devices.sort(key=lambda d: (d.kind, d.name.lower(), d.id))
             self._deliver((devices, by_id, note))
         except Exception:
@@ -1071,6 +1074,36 @@ class DeviceMonitor(QObject):
                          'note': idevice.IOS_NOTE, 'ifuse': bool(idevice.tools()['ifuse'])}))
         return out
 
+    def _android_devices(self) -> list[Device]:
+        """Android phones adb can see. A phone on USB and Wi-Fi at once is one device, listed by its own serial number."""
+        if not adb_phone.available():
+            return []
+        best, now = {}, time.monotonic()
+        for d in adb_phone.list_devices():
+            if d['state'] == 'offline':
+                continue
+            c = self._androids.get(d['serial'])
+            if d['state'] == 'ready' and (not c or c['state'] != 'ready' or now - c['at'] > 30):
+                c = self._androids[d['serial']] = {'state': 'ready', 'at': now, 'info': adb_phone.info(d['serial']),
+                                                   'cap': adb_phone.storage(d['serial'])}
+            elif d['state'] != 'ready':
+                c = self._androids[d['serial']] = {'state': d['state'], 'at': now, 'cap': (0, 0),
+                                                   'info': {'id': d['serial'], 'name': d['model'] or 'Android phone',
+                                                            'model': d['model'], 'vendor': '', 'android': ''}}
+            rec = dict(c, serial=d['serial'], usb=d['usb'])
+            old = best.get(rec['info']['id'])
+            if old is None or (rec['usb'] and not old['usb']):          # the cable is the steadier way
+                best[rec['info']['id']] = rec
+        out = []
+        for ident, r in best.items():
+            info, (total, free), ready = r['info'], r['cap'], r['state'] == 'ready'
+            out.append(Device(
+                id='adb:' + ident, kind='android', name=info['name'], model=info['model'], vendor=info['vendor'],
+                capacity=total, free=free, mounted=ready, glyph=GLYPH['mtp'],
+                details={'adb': r['serial'], 'state': r['state'], 'usb': r['usb'], 'android': info['android'],
+                         'message': '' if ready else adb_phone.ALLOW_HINT}))
+        return out
+
     # jobs
     def _find(self, device_id: str) -> Device | None:
         return next((d for d in self._devices if d.id == device_id), None)
@@ -1176,6 +1209,10 @@ class DeviceMonitor(QObject):
             if dev.mounted:
                 return self._finished('mount', device_id, 'done', "The phone is open.")
             return self._start('mount', device_id, self._do_phone, dev)
+        if dev.kind == 'android':               # nothing to mount: adb talks to the phone once the phone allows this computer
+            self.refresh()
+            return self._finished('mount', device_id, 'done' if dev.mounted else 'error',
+                                  "The phone is ready." if dev.mounted else adb_phone.ALLOW_HINT)
         if dev.details.get('locked'):
             return self._finished('mount', device_id, 'error', "This drive is encrypted. Open it in your file "
                                                                "manager first, then it shows up here.")
@@ -1579,6 +1616,8 @@ class DeviceMonitor(QObject):
 
     def unmount(self, device_id: str) -> str:
         dev = self._find(device_id)
+        if dev is not None and dev.kind == 'android':
+            return self._finished('unmount', device_id, 'done', "An Android phone is not mounted here, so there is nothing to unmount.")
         if dev is None or not dev.mounted:
             return self._finished('unmount', device_id, 'done', "It is not mounted.")
         if self._drive_busy(dev):
@@ -1592,6 +1631,11 @@ class DeviceMonitor(QObject):
             return self._finished('eject', device_id, 'error', _GONE)
         if self._drive_busy(dev):
             return self._finished('eject', device_id, 'error', _BUSY)
+        if dev.kind == 'android':
+            gone = adb_phone.disconnect(dev.details['adb'])          # only a Wi-Fi connection can be dropped from here
+            self.refresh()
+            return self._finished('eject', device_id, 'done', "Disconnected from the phone." if gone
+                                  else "Nothing is mounted, so the phone can be unplugged now.")
         return self._start('eject', device_id, self._do_eject, dev)
 
     def profiles(self, device_id: str) -> list[dict]:
@@ -1656,7 +1700,14 @@ class DeviceMonitor(QObject):
                 return self._start('burn', device_id, self._do_burn_audio, dev, [Path(p) for p in paths])
             return self._start('burn', device_id, self._do_burn, dev, [Path(p) for p in paths])
         if dev is None or not dev.mounted:
-            return self._finished('copy_to', device_id, 'error', "Mount the device first.")
+            return self._finished('copy_to', device_id, 'error',
+                                  adb_phone.ALLOW_HINT if dev is not None and dev.kind == 'android' else "Mount the device first.")
+        if dev.kind == 'android':
+            if self._busy.get(device_id):
+                return self._finished('copy_to', device_id, 'error',
+                                      "Another job is running on this device. Wait for it to finish first.")
+            return self._start('copy_to', device_id, self._do_copy_android, dev, [Path(p) for p in paths], profile,
+                               subdir, layout, playlist)
         if dev.read_only:
             why = (ipod._READ_ONLY_HFS if 'hfs' in dev.fs
                    else "This device is mounted read only, so nothing can be copied to it.")
@@ -1673,6 +1724,8 @@ class DeviceMonitor(QObject):
         dev = self._find(device_id)
         if dev is None or not dev.mounted:
             return self._finished('copy_from', device_id, 'error', "Mount the device first.")
+        if dev.kind == 'android':
+            return self._start('copy_from', device_id, self._do_pull_android, dev, list(items), Path(dest_dir))
         return self._start('copy_from', device_id, self._do_copy_from, dev, list(items), Path(dest_dir))
 
     def shutdown(self):
@@ -1853,6 +1906,8 @@ class DeviceMonitor(QObject):
                 items, info = self._scan_ipod(dev)
             elif dev.kind == 'iphone':
                 items, info = self._scan_phone(dev, subpath)
+            elif dev.kind == 'android':
+                items, info = self._scan_android(dev, subpath)
             else:
                 items, info = self._scan_files(dev, subpath)
             self.scan_ready.emit(rid, items, info)
@@ -1918,6 +1973,33 @@ class DeviceMonitor(QObject):
             info.update(folders=idevice.media_folders(root), library=bool(titles))
         info.update(count=len(items), truncated=truncated)
         return items, info
+
+    def _scan_android(self, dev: Device, subpath: str):
+        """The music in the phone's Music folder (or the folder below subpath), named as the files are: the phone's files
+        are not opened, so there are no tags and no lengths, only what the folders and file names say."""
+        parts = [p for p in re.split(r'[\\/]+', subpath) if p not in ('', '.')]
+        if '..' in parts:
+            raise DeviceError("That folder is outside the device.")
+        top = '/'.join([adb_phone.SHARED] + (parts or [MUSIC_DIR]))
+        items, truncated = [], False
+        for rel, size in sorted(adb_phone.remote_files(dev.details['adb'], top).items()):
+            bits = rel.split('/')
+            ext = Path(bits[-1]).suffix.lower()
+            if ext not in AUDIO_EXTS or bits[-1].startswith('.'):
+                continue
+            if len(items) >= MAX_SCAN:
+                truncated = True
+                break
+            stem = Path(bits[-1]).stem
+            m = re.match(r'^(?:(\d+)-)?(\d+)\s*[-._]\s*(.+)$', stem)       # "03 - Title" or "1-03 - Title"
+            items.append({'path': top + '/' + rel, 'rel': printable(rel), 'title': printable(m.group(3) if m else stem),
+                          'artist': printable(bits[-3]) if len(bits) >= 3 else '', 'artists': [],
+                          'album': printable(bits[-2]) if len(bits) >= 2 else '', 'track': int(m.group(2)) if m else 0,
+                          'duration': 0, 'size': size, 'format': ext.lstrip('.'), 'ipod_id': None, 'playlists': [],
+                          'albumartist': '', 'genre': '', 'year': 0, 'disc': int(m.group(1) or 0) if m else 0,
+                          'rating': 0, 'plays': 0})
+        return items, {'kind': 'android', 'device': dev.id, 'subpath': subpath, 'count': len(items), 'root': '',
+                       'truncated': truncated, 'rockbox': False}
 
     # copying
     def _prepare(self, job: _Job, it: dict, tmp: Path) -> tuple[Path, dict]:
@@ -2037,6 +2119,128 @@ class DeviceMonitor(QObject):
         job.text = text
         if skipped or counts['failed']:
             self.device_message.emit(dev.id, '; '.join(skipped[:3] + counts['failed'][:3]))
+
+    def _do_copy_android(self, job, dev, paths, profile, subdir, layout, playlist):
+        """Songs go to the phone's Music folder (or subdir) laid out as for a drive, videos to Movies, each pushed with
+        adb. What is already there with the same size is left alone. The phone plays what it is sent, so Automatic
+        copies as it is."""
+        serial, target = dev.details['adb'], Target()
+        if profile not in {p['id'] for p in profiles_for(target)}:
+            profile = 'auto'
+        job.text = "Looking at the files"
+        job.publish(True)
+        sources = _expand(paths, AUDIO_EXTS | VIDEO_EXTS)
+        if not sources:
+            raise DeviceError("There is no music or video in what was chosen.")
+        parts = [p for p in re.split(r'[\\/]+', subdir) if p not in ('', '.')]
+        if '..' in parts:
+            raise DeviceError("That folder is outside the device.")
+        music = Path('/'.join([adb_phone.SHARED] + (parts or [MUSIC_DIR])))
+        movies = Path(adb_phone.SHARED) / 'Movies'
+        songs = [s for s in sources if s.suffix.lower() not in VIDEO_EXTS]
+        todo, skipped, _, _ = self._plan_copy(job, dev, songs, target, profile, music, layout) if songs else ([], [], 0, [])
+        taken = {}
+        for src in sources:
+            if src.suffix.lower() in VIDEO_EXTS:
+                todo.append({'src': src, 'tags': blank_tags(src), 'plan': {'action': 'copy', 'ext': src.suffix.lower()},
+                             'dest': free_path(movies / fat_name(src.name), taken), 'size': src.stat().st_size})
+        have = {}
+        for root in {music, movies}:
+            have[root] = adb_phone.remote_files(serial, root.as_posix())
+
+        def there(it):
+            root = movies if it['src'].suffix.lower() in VIDEO_EXTS else music
+            return it['plan']['action'] == 'copy' and have[root].get(it['dest'].relative_to(root).as_posix()) == it['size']
+        already = sum(1 for it in todo if there(it))
+        todo = [it for it in todo if not there(it)]
+        job.total_files = len(todo)
+        if not todo:
+            job.text = ("Everything is already on the phone." if already
+                        else "Nothing could be sent. %s" % '; '.join(skipped[:2]))
+            return
+        need, free = sum(i['size'] for i in todo), adb_phone.storage(serial)[1]
+        if free and need > free:
+            raise DeviceError("There is not enough room on %s: about %d MB needed, %d MB free."
+                              % (dev.name, need >> 20, free >> 20))
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix='job-', dir=self.cache_dir))
+        counts, made = {'copied': 0, 'converted': 0, 'failed': []}, set()
+        try:
+            for n, it in enumerate(todo):
+                if job.cancel.is_set():
+                    raise _Cancelled
+                job.done_files, job.sub = n, 0.0
+                job.text = "Sending %d of %d: %s" % (n + 1, len(todo), it['tags']['title'] or it['src'].stem)
+                job.publish()
+                try:
+                    path, _ = self._prepare(job, it, tmp)
+                except ConvertError as e:
+                    counts['failed'].append(str(e))
+                    continue
+                folder = it['dest'].parent.as_posix()
+                try:
+                    if folder not in made:
+                        if not adb_phone.make_folder(serial, folder):
+                            raise DeviceError("The phone would not make the folder %s." % folder)
+                        made.add(folder)
+                    why = adb_phone.push(serial, path, it['dest'].as_posix(), job.cancel)
+                finally:
+                    if path != it['src']:
+                        path.unlink(missing_ok=True)
+                if why == 'stopped':
+                    raise _Cancelled
+                if why:
+                    counts['failed'].append("%s: %s" % (it['src'].name, why))
+                    continue
+                counts['copied'] += 1
+                counts['converted'] += it['plan']['action'] == 'convert'
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        job.done_files = job.total_files
+        text = "Sent %d" % counts['copied']
+        if counts['converted']:
+            text += ", converted %d" % counts['converted']
+        text += '.' + (" %d already there." % already if already else '')
+        if skipped:
+            text += " Skipped %d: %s." % (len(skipped), '; '.join(skipped[:2]))
+        if playlist:
+            text += " Playlists are not written to Android phones."
+        if counts['failed']:
+            text += " %d failed: %s" % (len(counts['failed']), counts['failed'][0])
+        job.text = text
+        if skipped or counts['failed']:
+            self.device_message.emit(dev.id, '; '.join(skipped[:3] + counts['failed'][:3]))
+
+    def _do_pull_android(self, job, dev, items, dest_dir):
+        """Songs off the phone with adb pull, in the folders they are in on the phone below their common folder."""
+        serial = dev.details['adb']
+        rels = [it.get('rel', '').replace('\\', '/') or Path(it['path']).name for it in items]
+        if not items:
+            raise DeviceError("Nothing was chosen.")
+        common = os.path.commonpath([os.path.dirname(r) or '.' for r in rels])
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        job.total_files, taken, copied, already = len(items), {}, 0, 0
+        for n, (it, rel) in enumerate(zip(items, rels)):
+            if job.cancel.is_set():
+                raise _Cancelled
+            job.done_files, job.text = n, "Copying %d of %d: %s" % (n + 1, len(items), it.get('title') or rel)
+            job.publish()
+            dest = dest_dir / Path(*[fat_name(x) for x in Path(os.path.relpath(rel, common or '.')).parts])
+            if dest.exists() and dest.stat().st_size == it.get('size'):
+                already += 1
+                continue
+            dest = free_path(dest, taken)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            why = adb_phone.pull(serial, it['path'], dest, job.cancel)
+            if why == 'stopped':
+                dest.unlink(missing_ok=True)
+                raise _Cancelled
+            if why:
+                dest.unlink(missing_ok=True)
+                raise DeviceError("%s could not be copied: %s" % (rel, why))
+            copied += 1
+        job.text = "Copied %d song%s to %s.%s" % (copied, '' if copied == 1 else 's', dest_dir,
+                                                  " %d were already there." % already if already else '')
 
     def _copy_files(self, job, dev, todo, tmp, entries, playlist) -> dict:
         counts, albums = {'copied': 0, 'converted': 0, 'failed': []}, {}

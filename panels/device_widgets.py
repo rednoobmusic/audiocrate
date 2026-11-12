@@ -111,6 +111,8 @@ def card_state(dev, job: str = "") -> tuple[str, str]:
     d = dev.details
     if job:
         return job, "busy"
+    if dev.kind == "android":
+        return ("Ready, sends with adb", "ok") if dev.mounted else ("Allow it on the phone", "warn")
     if dev.kind == "iphone":
         return {"mounted": ("Open, read only", "ok"), "paired": ("Paired, not opened", "idle"),
                 "waiting": ("Tap Trust on the phone", "warn"), "locked": ("The phone is locked", "warn"),
@@ -132,6 +134,10 @@ def card_state(dev, job: str = "") -> tuple[str, str]:
 def model_line(dev, with_fs: bool = True) -> str:
     """The dim line under a card's name: the model and, unless left out, the file system."""
     d = dev.details
+    if dev.kind == "android":
+        return ", ".join(x for x in (dev.model if dev.model and dev.model != dev.name else "Android phone",
+                                     ("Android " + d["android"]) if d.get("android") else "",
+                                     "USB" if d.get("usb") else "Wi-Fi") if x)
     if dev.kind == "iphone":
         return ", ".join(x for x in (d.get("family") or "iPhone", ("iOS " + d["ios"]) if d.get("ios") else "") if x)
     model = dev.model if dev.model and dev.model != dev.name else ""
@@ -605,7 +611,7 @@ class DeviceCard(QWidget):
             p.setPen(sc.fg)
             p.drawText(tile, Qt.AlignCenter, dev.glyph)
         else:
-            draw_icon(p, {"ipod": "ipod", "iphone": "phone"}.get(dev.kind, "usb"), QRectF(tile).adjusted(5, 5, -5, -5), sc.fg)
+            draw_icon(p, {"ipod": "ipod", "iphone": "phone", "android": "phone"}.get(dev.kind, "usb"), QRectF(tile).adjusted(5, 5, -5, -5), sc.fg)
         # name and eject
         p.setFont(self.font())
         p.setPen(sc.fg)
