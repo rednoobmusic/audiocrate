@@ -3,7 +3,7 @@
 #   makepkg -si -p packaging/PKGBUILD
 # After that it is a normal package: start it from the menu, remove it with `pacman -R audiocrate`.
 pkgname=audiocrate
-pkgver=1.10.0       # keep in sync with core/_version.py
+pkgver=1.10.1       # keep in sync with core/_version.py
 pkgrel=1
 pkgdesc="Audio player with live DSP, parametric EQ, visualizers and chiptune support"
 arch=('any')
@@ -58,6 +58,10 @@ EOF
 
     install -Dm644 "$root/packaging/audiocrate.desktop" \
         "$pkgdir/usr/share/applications/audiocrate.desktop"
+    install -Dm644 "$root/packaging/firewall/audiocrate.ufw" \
+        "$pkgdir/etc/ufw/applications.d/audiocrate"
+    install -Dm644 "$root/packaging/firewall/audiocrate.xml" \
+        "$pkgdir/usr/lib/firewalld/services/audiocrate.xml"
     install -Dm644 "$root/icon.png" \
         "$pkgdir/usr/share/icons/hicolor/256x256/apps/audiocrate.png"
 }

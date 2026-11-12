@@ -1,0 +1,4 @@
+[AudioCrate]
+title=AudioCrate phone sync
+description=Lets a paired phone find this computer and play its music
+ports=8745

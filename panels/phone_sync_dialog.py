@@ -5,12 +5,15 @@ while it is open, and sends what the person chose back.
 """
 from __future__ import annotations
 
+import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QVBoxLayout)
+
+from integrations import firewall
 
 _open: list = []          # the window that is open, so that the menu raises it instead of making a second
 
@@ -89,13 +92,17 @@ class PhoneSyncDialog(QDialog):
         self._pair.clicked.connect(self._new_code)
         lay.addWidget(self._pair)
 
-        self._firewall = QLabel("The phone cannot find this computer? A firewall may be in the way. It has to let the phone reach "
-                                "TCP and UDP port %d from your own network (for ufw: sudo ufw allow from 192.168.0.0/16 to any "
-                                "port %d). Windows asks once when sharing is switched on, say yes for private networks."
-                                % (sync.core.status()["port"], sync.core.status()["port"]))
+        port = sync.core.status()["port"]
+        self._fw_plan = firewall.plan(port)
+        self._firewall = QLabel("The phone cannot find this computer? A firewall%s may be blocking it. It has to let the phone "
+                                "reach port %d from your own network." % (" (%s)" % self._fw_plan[0] if self._fw_plan else "", port))
         self._firewall.setWordWrap(True)
         self._firewall.setEnabled(False)
         lay.addWidget(self._firewall)
+        self._allow = QPushButton("Allow phones on my network")
+        self._allow.clicked.connect(self._open_firewall)
+        lay.addWidget(self._allow)
+        self._fw_result: list = []
 
         lay.addWidget(self._head("Paired phones"))
         self._list = QListWidget()
@@ -140,6 +147,12 @@ class PhoneSyncDialog(QDialog):
             self._sync.core.config.save()
             self._sync.core.wake.set()
 
+    def _open_firewall(self):
+        self._allow.setEnabled(False)
+        self._allow.setText("Waiting for the password prompt…")
+        port = self._sync.core.status()["port"]
+        threading.Thread(target=lambda: self._fw_result.append(firewall.allow(port)), daemon=True).start()
+
     def _new_code(self):
         if self._sync.core.running:
             self._sync.core.new_code()
@@ -165,7 +178,17 @@ class PhoneSyncDialog(QDialog):
         self._on.blockSignals(True)
         self._on.setChecked(running or bool(self._sync.core.config.data.get("enabled") and not st["error"]))
         self._on.blockSignals(False)
-        self._firewall.setVisible(running and not st["devices"])
+        show = running and not st["devices"]
+        self._firewall.setVisible(show)
+        self._allow.setVisible(show and self._fw_plan is not None)
+        if self._fw_result:
+            ok, msg = self._fw_result.pop()
+            self._allow.setEnabled(True)
+            self._allow.setText("Allow phones on my network")
+            if ok:
+                self._firewall.setText(msg + " Add the computer on the phone again.")
+            else:
+                QMessageBox.warning(self, "Firewall", msg)
         self._pair.setEnabled(running)
         self._pair_help.setEnabled(running)
         if st["error"]:

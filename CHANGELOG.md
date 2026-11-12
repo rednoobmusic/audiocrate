@@ -1,5 +1,10 @@
 # AudioCrate changelog
 
+## 1.10.1 (2026-11-12)
+
+### Added
+- Sync with a phone: when a firewall (ufw, firewalld or Windows Firewall) may be blocking the phone, the window has an Allow phones on my network button. It opens the sync port for the home network only and asks for the password the usual way, so no terminal is needed. The Arch package also installs a ufw profile and a firewalld service.
+
 ## 1.10.0 (2026-11-12)
 
 ### Added

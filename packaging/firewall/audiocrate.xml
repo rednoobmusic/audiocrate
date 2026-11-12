@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>AudioCrate phone sync</short>
+  <description>Lets a paired phone find this computer and play its music.</description>
+  <port protocol="tcp" port="8745"/>
+  <port protocol="udp" port="8745"/>
+</service>
