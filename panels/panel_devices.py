@@ -34,6 +34,7 @@ MODES = {
     "iphone": [("songs", "Music"), ("folders", "Folders"), ("files", "Files")],
     "cd": [("songs", "Songs"), ("files", "Folders")],
     "android": [("songs", "Songs"), ("albums", "Albums"), ("artists", "Artists")],
+    "mtp": [("songs", "Songs"), ("albums", "Albums"), ("artists", "Artists")],
 }
 PHONE_MUSIC = "iTunes_Control/Music"
 VERBS = {"copy_to": ("Copying to", "Copied to", "Could not copy to", "Stopped copying to"),
@@ -646,9 +647,11 @@ class DevicesWidget(QWidget):
                 return "open", glyph, f"{dev.name or thing} is paired", "Open it to see its music and folders.", "Open"
             title = PHONE_TITLES.get(state, PHONE_TITLES["unpaired"]).format(dev.name or thing if state == "unpaired" else thing)
             return "pair", glyph, title, d.get("message", ""), "Pair"
-        if dev.kind == "android" and not dev.mounted:
+        if dev.kind in ("android", "mtp") and not dev.mounted:
             if busy:
                 return "mounting", glyph, f"Opening {dev.name}", "", ""
+            if dev.kind == "mtp":
+                return "mount", glyph, f"{dev.name} is not open", d.get("message", ""), "Open"
             return ("mount", glyph, f"{dev.name} is waiting for you", d.get("message", ""), "Check again")
         if d.get("locked"):
             return "locked", "lock", "This drive is encrypted", "Open it in your file manager first, then it shows up here.", ""

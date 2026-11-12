@@ -31,6 +31,7 @@ import converter as cv
 import discs
 import idevice
 import ipod
+import mtp_phone
 import phone_files
 import plat_fs
 import plat_paths
@@ -541,7 +542,10 @@ def put_file(src: Path, dest: Path, job: _Job):
     """Copy src to dest in chunks, through a hidden partial file, so that cancel is heard, progress is known and
     a cancel or an error never leaves half a song behind. The mtime comes along where the file system allows."""
     src, dest = Path(plat_fs.fit(src)), Path(plat_fs.fit(dest))
-    part = dest.with_name('.' + dest.name + '.part')
+    # MTP makes a file appear only when it is complete, and cannot rename what it holds, so it is written in place
+    direct = '/gvfs/mtp:' in dest.as_posix()
+    part = dest if direct else dest.with_name('.' + dest.name + '.part')
+    done = False
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with open(src, 'rb') as a, open(part, 'wb') as b:
@@ -557,12 +561,15 @@ def put_file(src: Path, dest: Path, job: _Job):
             os.utime(part, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
         except OSError:
             pass
-        plat_fs.replace(part, dest)
+        if not direct:
+            plat_fs.replace(part, dest)
+        done = True
     except OSError as e:
         raise DeviceError(_os_message(e))
     finally:
         try:
-            part.unlink(missing_ok=True)
+            if not (direct and done):
+                part.unlink(missing_ok=True)
         except OSError:
             pass                    # the device is probably gone, and that is what the error already says
 
@@ -800,6 +807,7 @@ class DeviceMonitor(QObject):
         self._lock = threading.Lock()
         self._pairing: dict = {}
         self._phones: dict = {}
+        self._mtp_cap: dict = {}                # host -> {'cap': (total, free), 'at'}, asked again after 30 s
         self._androids: dict = {}               # adb serial -> what the phone said about itself, kept for 30 s
         self.roots_file = Path(roots_file or plat_paths.config_dir() / 'device_roots.json')
         self._roots: dict | None = None            # device id -> the folder to read, '.' for the whole drive
@@ -895,8 +903,14 @@ class DeviceMonitor(QObject):
                     entries = self._backend.snapshot()
             devices, by_id = self._build(entries)
             # phones are looked for while the panel is shown, and kept as they were while it is hidden
-            devices += (self._phone_devices() + self._android_devices() if self._active
-                        else [d for d in self._devices if d.kind in ('iphone', 'android')])
+            if self._active:
+                devices += self._phone_devices()
+                adb = self._android_devices()
+                # a phone adb already serves is not listed a second time because it is also open as a folder
+                serials = [d.id[4:] for d in adb if d.mounted]
+                devices += adb + [d for d in self._mtp_devices() if not any(d.details['host'].endswith(x) for x in serials)]
+            else:
+                devices += [d for d in self._devices if d.kind in ('iphone', 'android', 'mtp')]
             devices.sort(key=lambda d: (d.kind, d.name.lower(), d.id))
             self._deliver((devices, by_id, note))
         except Exception:
@@ -1074,6 +1088,20 @@ class DeviceMonitor(QObject):
                          'note': idevice.IOS_NOTE, 'ifuse': bool(idevice.tools()['ifuse'])}))
         return out
 
+    def _mtp_devices(self) -> list[Device]:
+        """Phones that are in File transfer mode: open as a folder when GVfs has mounted them, waiting otherwise."""
+        out, now = [], time.monotonic()
+        for f in mtp_phone.found():
+            c = self._mtp_cap.get(f['host'])
+            if f['mount'] is not None and (not c or c['mount'] != f['mount'] or now - c['at'] > 30):
+                c = self._mtp_cap[f['host']] = {'at': now, 'mount': f['mount'], 'cap': mtp_phone.capacity(f['mount'])}
+            total, free = c['cap'] if c and f['mount'] is not None else (0, 0)
+            out.append(Device(
+                id='mtp:' + f['host'], kind='mtp', name=f['name'], model=f['name'], mount=f['mount'], capacity=total, free=free,
+                mounted=f['mount'] is not None, glyph=GLYPH['mtp'],
+                details={'host': f['host'], 'uri': f['uri'], 'message': '' if f['mount'] is not None else mtp_phone.UNLOCK_HINT}))
+        return out
+
     def _android_devices(self) -> list[Device]:
         """Android phones adb can see. A phone on USB and Wi-Fi at once is one device, listed by its own serial number."""
         if not adb_phone.available():
@@ -1209,6 +1237,10 @@ class DeviceMonitor(QObject):
             if dev.mounted:
                 return self._finished('mount', device_id, 'done', "The phone is open.")
             return self._start('mount', device_id, self._do_phone, dev)
+        if dev.kind == 'mtp':
+            if dev.mounted:
+                return self._finished('mount', device_id, 'done', "The phone is open.")
+            return self._start('mount', device_id, self._do_mtp_open, dev)
         if dev.kind == 'android':               # nothing to mount: adb talks to the phone once the phone allows this computer
             self.refresh()
             return self._finished('mount', device_id, 'done' if dev.mounted else 'error',
@@ -1780,6 +1812,8 @@ class DeviceMonitor(QObject):
             flush(dev.mount)
         if dev.kind == 'iphone':
             ok, text = idevice.unmount_afc(dev.id)
+        elif dev.kind == 'mtp':
+            ok, text = mtp_phone.unmount(dev.details['host'])
         else:
             ok, text = self._backend.unmount(self._entries[dev.id])
         if not ok:
@@ -1815,6 +1849,14 @@ class DeviceMonitor(QObject):
                 self._phones.pop(dev.id, None)
             job.text = "Done. You can unplug the phone."
             return
+        if dev.kind == 'mtp':
+            if dev.mounted:
+                ok, text = mtp_phone.unmount(dev.details['host'])
+                if not ok:
+                    raise DeviceError("The phone could not be closed: %s" % text)
+                self._mtp_cap.pop(dev.details['host'], None)
+            job.text = "Done. You can unplug the phone."
+            return
         e = self._entries.get(dev.id)
         if e is None:
             raise DeviceError(_GONE)
@@ -1842,6 +1884,15 @@ class DeviceMonitor(QObject):
             job.text = "Safe to remove."
         else:
             job.text = "Unmounted. It is safe to remove."
+
+    def _do_mtp_open(self, job, dev):
+        job.text = "Opening the phone"
+        job.publish(True)
+        ok, text = mtp_phone.mount(dev.details['host'])
+        if not ok:
+            raise DeviceError(text)
+        self._mtp_cap.pop(dev.details['host'], None)
+        job.text = "The phone is open."
 
     def _do_phone(self, job, dev):
         udid = dev.id
@@ -1908,6 +1959,8 @@ class DeviceMonitor(QObject):
                 items, info = self._scan_phone(dev, subpath)
             elif dev.kind == 'android':
                 items, info = self._scan_android(dev, subpath)
+            elif dev.kind == 'mtp':
+                items, info = self._scan_mtp(dev, subpath)
             else:
                 items, info = self._scan_files(dev, subpath)
             self.scan_ready.emit(rid, items, info)
@@ -1974,15 +2027,12 @@ class DeviceMonitor(QObject):
         info.update(count=len(items), truncated=truncated)
         return items, info
 
-    def _scan_android(self, dev: Device, subpath: str):
-        """The music in the phone's Music folder (or the folder below subpath), named as the files are: the phone's files
-        are not opened, so there are no tags and no lengths, only what the folders and file names say."""
-        parts = [p for p in re.split(r'[\\/]+', subpath) if p not in ('', '.')]
-        if '..' in parts:
-            raise DeviceError("That folder is outside the device.")
-        top = '/'.join([adb_phone.SHARED] + (parts or [MUSIC_DIR]))
+    @staticmethod
+    def _named_items(found, dev: Device, subpath: str):
+        """Scan items for the files of a phone, from (path below the folder, size, full path) alone: they are not opened, so
+        there are no tags and no lengths, only what the folders and file names say (Artist/Album/03 - Title.mp3)."""
         items, truncated = [], False
-        for rel, size in sorted(adb_phone.remote_files(dev.details['adb'], top).items()):
+        for rel, size, full in sorted(found):
             bits = rel.split('/')
             ext = Path(bits[-1]).suffix.lower()
             if ext not in AUDIO_EXTS or bits[-1].startswith('.'):
@@ -1992,14 +2042,41 @@ class DeviceMonitor(QObject):
                 break
             stem = Path(bits[-1]).stem
             m = re.match(r'^(?:(\d+)-)?(\d+)\s*[-._]\s*(.+)$', stem)       # "03 - Title" or "1-03 - Title"
-            items.append({'path': top + '/' + rel, 'rel': printable(rel), 'title': printable(m.group(3) if m else stem),
+            items.append({'path': full, 'rel': printable(rel), 'title': printable(m.group(3) if m else stem),
                           'artist': printable(bits[-3]) if len(bits) >= 3 else '', 'artists': [],
                           'album': printable(bits[-2]) if len(bits) >= 2 else '', 'track': int(m.group(2)) if m else 0,
                           'duration': 0, 'size': size, 'format': ext.lstrip('.'), 'ipod_id': None, 'playlists': [],
                           'albumartist': '', 'genre': '', 'year': 0, 'disc': int(m.group(1) or 0) if m else 0,
                           'rating': 0, 'plays': 0})
-        return items, {'kind': 'android', 'device': dev.id, 'subpath': subpath, 'count': len(items), 'root': '',
+        return items, {'kind': dev.kind, 'device': dev.id, 'subpath': subpath, 'count': len(items), 'root': '',
                        'truncated': truncated, 'rockbox': False}
+
+    @staticmethod
+    def _phone_subpath(subpath: str) -> list[str]:
+        parts = [p for p in re.split(r'[\\/]+', subpath) if p not in ('', '.')]
+        if '..' in parts:
+            raise DeviceError("That folder is outside the device.")
+        return parts or [MUSIC_DIR]
+
+    def _scan_android(self, dev: Device, subpath: str):
+        """The music in the phone's Music folder (or the folder below subpath), listed with adb."""
+        top = '/'.join([adb_phone.SHARED] + self._phone_subpath(subpath))
+        found = [(rel, size, top + '/' + rel) for rel, size in adb_phone.remote_files(dev.details['adb'], top).items()]
+        return self._named_items(found, dev, subpath)
+
+    def _scan_mtp(self, dev: Device, subpath: str):
+        """The same for a phone open as a folder. Reading a song's tags over MTP would fetch the whole file, so none is opened."""
+        base = safe_join(dev.mount, '/'.join(self._phone_subpath(subpath)))
+        found = []
+        for dirpath, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+            for f in files:
+                p = Path(dirpath) / f
+                try:
+                    found.append((p.relative_to(base).as_posix(), p.stat().st_size, str(p)))
+                except OSError:
+                    continue
+        return self._named_items(found, dev, subpath)
 
     # copying
     def _prepare(self, job: _Job, it: dict, tmp: Path) -> tuple[Path, dict]:
@@ -2087,7 +2164,8 @@ class DeviceMonitor(QObject):
                     raise DeviceError(_os_message(e))
                 flush(dev.mount)
             return
-        need, free = sum(i['size'] for i in todo), shutil.disk_usage(dev.mount).free
+        need = sum(i['size'] for i in todo)
+        free = (dev.free or float('inf')) if dev.kind == 'mtp' else shutil.disk_usage(dev.mount).free
         if base is not None and need > free:
             raise DeviceError("There is not enough room on %s: about %d MB needed, %d MB free."
                               % (dev.name, need >> 20, free >> 20))
