@@ -1,5 +1,10 @@
 # AudioCrate changelog
 
+## 1.10.0 (2026-11-12)
+
+### Added
+- Phone sync. File, Sync with a phone shares this library (songs and videos, with tags and covers) with AudioCrate on a phone over the home network, with nothing to set up beyond a switch: the phone finds this computer by itself and is paired with a six digit code, which replaces the rclone, systemd and password setup of the standalone sync server. Only phones that were paired, on addresses of your own network, can connect, and a phone can be removed in the same window. Playlists go both ways: the computer's tabs show on the phone, and the playlists made on the phone from this library come here as tabs named after the phone (each playlist is changed where it was made). What the phone played is added to the listening statistics, and a new song or playlist reaches an open phone within seconds. The protocol is written down in docs/PHONE_SYNC.md.
+
 ## 1.9.0 (2026-11-12)
 
 ### Added

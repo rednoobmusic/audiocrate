@@ -412,6 +412,20 @@ class MainWindow(QMainWindow):
             log.exception("web remote failed to start")
             self._webremote = None
 
+        # Phone sync: this library for AudioCrate on a phone, off until it is switched on in File, Sync with a phone. The
+        # computer's playlist tabs are handed to it live, and the playlists and plays a phone sends come back as signals.
+        try:
+            import phone_sync
+            self._phone_sync = phone_sync.PhoneSync(self)
+            self._phone_sync.phone_playlists.connect(self._on_phone_playlists)
+            self._phone_sync.plays.connect(self._on_phone_plays)
+            self._phone_sync.provide_playlists(self._playlist.tabs_for_sync)
+            self._phone_sync.start_if_enabled()
+        except Exception:
+            from applog import log
+            log.exception("phone sync failed to start")
+            self._phone_sync = None
+
         # Sleep timer: timed countdown pauses playback; "end of track" is handled
         # by the player (stop_after_current). Both clear the menu selection.
         self._sleep = SleepTimer(self)
@@ -653,6 +667,36 @@ class MainWindow(QMainWindow):
         """Called on a converter thread when a file starts: a private copy of the equalizer, DSP chain and Enhance."""
         from dsp_offline import offline_stage
         return offline_stage(self._player._dsp, path, rate)
+
+    def _open_phone_sync(self):
+        if getattr(self, "_phone_sync", None) is None:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.information(self, "Sync with a phone", "Phone sync could not start. The log says why.")
+            return
+        from phone_sync_dialog import open_phone_sync
+        open_phone_sync(self, self._phone_sync)
+
+    def _on_phone_playlists(self, device: str, lists):
+        """A phone sent its playlists (None: it was removed): one tab each, named after the phone."""
+        if lists is None:
+            self._playlist.drop_phone_lists(device)
+            return
+        for item in lists:
+            self._playlist.put_phone_list(device, item["name"], item["paths"])
+        self._playlist.drop_phone_lists(device, keep={item["name"] for item in lists})
+
+    def _on_phone_plays(self, device: str, events):
+        """What a phone played counts in the listening statistics, if those are on."""
+        from types import SimpleNamespace
+        from audio_files import read_tags
+        for e in events:
+            try:
+                t = read_tags(Path(e["path"]))
+                track = SimpleNamespace(artist=t.get("artist", ""), title=t.get("title") or Path(e["path"]).stem,
+                                        artists=t.get("artists") or [])
+                self._play_stats.add_external(track, e["listenedMs"], e["counted"], e["at"])
+            except Exception:
+                pass
 
     def _convert_pick(self):
         exts = " ".join(f"*{e}" for e in sorted(PLAYABLE_EXTS))
@@ -1852,6 +1896,7 @@ class MainWindow(QMainWindow):
         fm.addAction("Add files…",  self._add_files)
         fm.addAction("Add folder…", self._add_folder)
         fm.addAction("Convert files…", self._convert_pick)
+        fm.addAction("Sync with a phone…", self._open_phone_sync)
         fm.addSeparator()
         fm.addAction("Play a disc image…", self._play_image)
         fm.addAction("Play a DVD or Blu-ray folder…", self._play_disc_folder)
@@ -2476,6 +2521,11 @@ class MainWindow(QMainWindow):
         try: self._player.state_changed.disconnect()
         except Exception: pass
         try: self._player.position_changed.disconnect()
+        except Exception: pass
+
+        try:
+            if getattr(self, "_phone_sync", None) is not None:
+                self._phone_sync.shutdown()
         except Exception: pass
 
         # Stop the web remote's HTTP thread before the player goes away

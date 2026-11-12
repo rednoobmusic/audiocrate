@@ -168,8 +168,8 @@ class PlayStatsTracker(QObject):
         entry["title"] = track.title
         return entry
 
-    def _bump_daily(self, track, plays: int, ms: int):
-        day = self._data["daily"].setdefault(datetime.date.today().isoformat(), {})
+    def _bump_daily(self, track, plays: int, ms: int, date: datetime.date | None = None):
+        day = self._data["daily"].setdefault((date or datetime.date.today()).isoformat(), {})
         cell = day.setdefault(_track_key(track), [0, 0])
         cell[0] += plays
         cell[1] += ms
@@ -192,6 +192,25 @@ class PlayStatsTracker(QObject):
             return
         self._track_entry(track)["play_count"] += 1
         self._bump_daily(track, 1, 0)
+        self._queue_save()
+        self.stats_changed.emit()
+
+    def add_external(self, track, listened_ms: int, counted: bool, at_ms: int = 0):
+        """Listening that happened on another device (a phone), added the way listening here is: the time heard, and a
+        play when that device counted one. `track` needs artist, title and artists; `at_ms` is when, in Unix milliseconds."""
+        if not self._enabled or not track.title:
+            return
+        listened_ms = max(0, int(listened_ms))
+        self._data["total_listened_ms"] = self._data.get("total_listened_ms", 0) + listened_ms
+        entry = self._track_entry(track)
+        entry["listened_ms"] += listened_ms
+        if counted:
+            entry["play_count"] += 1
+        try:
+            day = datetime.date.fromtimestamp(at_ms / 1000) if at_ms > 0 else None
+        except (OverflowError, OSError, ValueError):
+            day = None
+        self._bump_daily(track, 1 if counted else 0, listened_ms, day)
         self._queue_save()
         self.stats_changed.emit()
 

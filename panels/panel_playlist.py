@@ -134,6 +134,7 @@ class _PlaylistTab(PlaylistView):
     Dragging or moving rows while a sort is showing keeps that sorted order as the
     new arranged one first, so what you see is what you rearrange.
     """
+    phone_origin = None          # the phone this tab mirrors a playlist of (phone sync), None for the person's own
 
     play_requested = Signal(int)
     notify         = Signal(str)         # one-liners for the status bar
@@ -856,6 +857,45 @@ class PlaylistPanel(QWidget):
                                  or self._columns)
         return lst
 
+    # playlists that phones made and phone sync keeps here: one tab for each, named "<playlist> (<phone>)", rewritten
+    # whenever the phone sends it again (what is edited in such a tab is lost then), and left out of what the phone is sent
+    def put_phone_list(self, device: str, name: str, paths: list):
+        title = f"{name} ({device})"
+        for i in range(self._tabs.count()):
+            lst = self._tabs.widget(i)
+            if isinstance(lst, _PlaylistTab) and getattr(lst, "phone_origin", None) == device and self._tabs.tabText(i) == title:
+                if [str(p) for p in lst.manual_paths()] != [str(p) for p in paths]:
+                    lst.clear_all()
+                    lst.add_paths([Path(p) for p in paths])
+                return
+        lst = self._make_tab()
+        lst.phone_origin = device
+        lst.add_paths([Path(p) for p in paths])
+        self._tabs.addTab(lst, title)
+
+    def drop_phone_lists(self, device: str, keep: set | None = None):
+        """Close the tabs of a phone's playlists, all of them or all but those named in `keep` (titles without the phone)."""
+        for i in reversed(range(self._tabs.count())):
+            lst = self._tabs.widget(i)
+            if isinstance(lst, _PlaylistTab) and getattr(lst, "phone_origin", None) == device:
+                title = self._tabs.tabText(i)
+                if keep is None or title not in {f"{n} ({device})" for n in keep}:
+                    self._tabs.removeTab(i)
+                    lst.deleteLater()
+
+    def tabs_for_sync(self) -> list[dict]:
+        """The computer's own tabs as phone sync sends them: [{'name', 'sort', 'paths'}]. Read from the live tabs, so a
+        change reaches the phone without waiting for the session file, which is written when the program closes."""
+        out = []
+        for i in range(self._tabs.count()):
+            lst = self._tabs.widget(i)
+            if not isinstance(lst, _PlaylistTab) or getattr(lst, "phone_origin", None):
+                continue
+            sort = lst.view_state().get("sort")
+            key = str(sort[0][0]) if (isinstance(sort, list) and len(sort) == 1 and sort[0][1] is False) else None
+            out.append({"name": self._tabs.tabText(i).strip(), "sort": key, "paths": [str(p) for p in lst.manual_paths()]})
+        return out
+
     def _new_tab(self, name: str = ""):
         if not name:
             name, ok = QInputDialog.getText(self, "New playlist", "Name:")
@@ -939,6 +979,7 @@ class PlaylistPanel(QWidget):
             # keep unavailable tracks (greyed), never silently shrink a saved list
             paths = [Path(s) for s in entry.get("paths", [])]
             lst   = self._make_tab()
+            lst.phone_origin = entry.get("phone") or None
             lst.add_paths(paths)
             # after the rows, so a saved sort applies to a populated tab
             lst.restore_header_state(columns)
@@ -976,6 +1017,7 @@ class PlaylistPanel(QWidget):
                 data.append({
                     "name":  self._tabs.tabText(i),
                     "paths": [str(p) for p in lst.manual_paths()],
+                    **({"phone": lst.phone_origin} if getattr(lst, "phone_origin", None) else {}),
                     **lst.view_state(),
                 })
         # One layout for all the tabs, since they all show the same columns.
