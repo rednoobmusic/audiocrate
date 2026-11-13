@@ -113,6 +113,53 @@ def send_trigger(pid: int, which: str) -> None:
         close(handle)
 
 
+_fault_keep: list = []          # the callback must outlive the program, Windows keeps only its address
+
+
+def fault_site(path) -> None:
+    """Windows only: when the program dies of a native fault, add one line to the crash file saying which DLL it was in and
+    where. faulthandler's own report has only the Python frames, which for a crash inside Qt or the graphics driver is the
+    line of the event loop and nothing else; the module name is what says whose bug it is."""
+    if sys.platform != "win32" or _fault_keep:
+        return
+    from ctypes import wintypes
+
+    class Record(ctypes.Structure):
+        _fields_ = [("code", wintypes.DWORD), ("flags", wintypes.DWORD), ("nested", ctypes.c_void_p),
+                    ("address", ctypes.c_void_p), ("count", wintypes.DWORD), ("info", ctypes.c_size_t * 15)]
+
+    class Pointers(ctypes.Structure):
+        _fields_ = [("record", ctypes.POINTER(Record)), ("context", ctypes.c_void_p)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    from_address, keep_count = 0x4, 0x2             # GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | ..._UNCHANGED_REFCOUNT
+    _declare(k, "GetModuleHandleExW", wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    _declare(k, "GetModuleFileNameW", wintypes.DWORD, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD)
+    _declare(k, "SetUnhandledExceptionFilter", ctypes.c_void_p, ctypes.c_void_p)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.POINTER(Pointers))
+    def handler(ptrs):
+        try:
+            r = ptrs.contents.record.contents
+            where = "unknown module"
+            base = ctypes.c_void_p()
+            if r.address and k.GetModuleHandleExW(from_address | keep_count, r.address, ctypes.byref(base)):
+                name = ctypes.create_unicode_buffer(520)
+                k.GetModuleFileNameW(base, name, 520)
+                where = "%s+0x%x" % (os.path.basename(name.value), r.address - (base.value or 0))
+            what = ""
+            if r.code == 0xC0000005 and r.count >= 2:          # access violation: info is (0 read, 1 write, 8 run), address
+                what = ", %s of 0x%x" % ({0: "read", 1: "write", 8: "run"}.get(r.info[0], "access"), r.info[1])
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("Native fault 0x%08x at %s%s\n" % (r.code, where, what))
+        except Exception:
+            pass
+        return 0                                                # EXCEPTION_CONTINUE_SEARCH: Windows ends the program as before
+
+    _fault_keep.append(handler)
+    k.SetUnhandledExceptionFilter(ctypes.cast(handler, ctypes.c_void_p))
+
+
 def freeze_dump(raw) -> None:
     """Windows: arrange for every thread's stack to be written to the open file raw if this is not called again within
     FREEZE_S seconds. The heartbeat of the window calls it, so a window stuck in native code, which no Python code can

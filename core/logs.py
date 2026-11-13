@@ -16,6 +16,7 @@ import signal
 import sys
 import time
 
+import plat_diag
 import plat_fs
 import plat_paths
 
@@ -190,6 +191,11 @@ def setup(level: str | None = None) -> logging.Logger:
     crash_to = crash_file or sys.stderr             # None in a windowed build whose crash file could not be opened
     if crash_to is not None:
         faulthandler.enable(file=crash_to, all_threads=True)
+        if crash_file:
+            try:
+                plat_diag.fault_site(CRASH_LOG)
+            except Exception:
+                pass
 
     # SIGUSR1 dumps every thread without killing anything, which is what you
     # want when it has not crashed but has stopped responding. diag.install()

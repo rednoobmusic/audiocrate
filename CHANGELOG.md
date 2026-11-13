@@ -1,5 +1,10 @@
 # AudioCrate changelog
 
+## 1.10.2 (2026-11-13)
+
+### Changed
+- Windows: when the program dies of a fault inside native code (the graphics driver, Qt, a codec), crash.log now says in which DLL and where, one line starting with "Native fault". The Python trace next to it only ever showed the line of the event loop for such a crash, so a report could not say whose bug it was.
+
 ## 1.10.1 (2026-11-12)
 
 ### Added
