@@ -70,6 +70,17 @@ class PhoneSyncDialog(QDialog):
         row.addWidget(self._name, 1)
         lay.addLayout(row)
 
+        away = QHBoxLayout()
+        away.addWidget(QLabel("Address away from home:"))
+        self._away = QLineEdit(sync.core.config.data.get("away", ""))
+        self._away.setPlaceholderText("optional, https://music.example.com")
+        self._away.setToolTip("Where this computer can be reached from the internet, for example through a Cloudflare Tunnel or "
+                              "Tailscale. Phones that are paired take it over and use it when they are not on your network. "
+                              "A phone cannot pair through it, only at home.")
+        self._away.editingFinished.connect(self._away_set)
+        away.addWidget(self._away, 1)
+        lay.addLayout(away)
+
         self._status = QLabel()
         self._status.setWordWrap(True)
         self._status.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -146,6 +157,17 @@ class PhoneSyncDialog(QDialog):
             self._sync.core.config.data["name"] = name
             self._sync.core.config.save()
             self._sync.core.wake.set()
+
+    def _away_set(self):
+        url = self._away.text().strip().rstrip("/")
+        if url and not url.startswith("https://"):
+            QMessageBox.warning(self, "Address away from home", "The address has to start with https://, so that the login is "
+                                "not sent in the open.")
+            self._away.setText(self._sync.core.config.data.get("away", ""))
+            return
+        if url != self._sync.core.config.data.get("away", ""):
+            self._sync.core.config.data["away"] = url
+            self._sync.core.config.save()
 
     def _open_firewall(self):
         self._allow.setEnabled(False)

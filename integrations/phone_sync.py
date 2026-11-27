@@ -763,6 +763,16 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
         return False
 
+    def _remote(self) -> bool:
+        """True for a request that came through a tunnel or proxy (it says so in its headers), so from the internet and not
+        from the network. Such a request can use a login but cannot pair: the code is for a phone next to the computer."""
+        return any(self.headers.get(h) for h in ('Cf-Connecting-Ip', 'X-Forwarded-For', 'Forwarded', 'X-Real-Ip'))
+
+    def end_headers(self):
+        if self._remote():
+            self.send_header('Cache-Control', 'private, no-store')      # a proxy in the way must not keep a song or a list
+        super().end_headers()
+
     def handle_one_request(self):
         try:
             if not private_address(self.client_address[0]):
@@ -782,7 +792,8 @@ class _Handler(BaseHTTPRequestHandler):
         core = self.core
         if path == '/health':
             return self._json({'app': 'audiocrate-sync', 'version': API_VERSION, 'name': core.config.name,
-                               'tracks': len(core.snap.tracks), 'generation': core.generation})
+                               'tracks': len(core.snap.tracks), 'generation': core.generation,
+                               'away': core.config.data.get('away', '')})
         if (who := self._device()) is None:
             return
         if path == '/index.json':
@@ -816,6 +827,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         core = self.core
         if path == '/pair':
+            if self._remote():
+                return self._json({'error': 'pair on the home network'}, 403)
             body = self._body()
             got = core.pair(str(body.get('code', '')), str(body.get('device', '')))
             if got is None:

@@ -27,6 +27,21 @@ phone is told which in the answer to its broadcast. A phone that cannot find the
 * **Listening**: what the phone played of this library is added to the listening statistics, when those are on.
 * **Updates**: the phone holds a request open while it is in front, and hears of a new song or playlist within seconds.
 
+## Away from home
+
+Type an https address into "Address away from home" in the sync window and a phone that is paired takes it over and uses it
+whenever it is not on the home network. Getting that address to reach this computer is outside AudioCrate. Two ways that need
+no open port on the router:
+
+* A Cloudflare Tunnel on this computer: `cloudflared tunnel create audiocrate`, `cloudflared tunnel route dns audiocrate
+  music.example.com`, and a config with `ingress: [{hostname: music.example.com, service: http://127.0.0.1:8745}]`, run as a
+  service. Leave the hostname out of any cache rule; the server marks what it sends from there as private.
+* Tailscale: the phone and the computer join the same tailnet and the address is the computer's tailnet name (Tailscale
+  already encrypts, so an `http://` address is accepted there only by typing it into the phone by hand).
+
+A request that arrives through a tunnel or proxy (it has a `Cf-Connecting-Ip`, `X-Forwarded-For`, `Forwarded` or `X-Real-Ip`
+header) needs a login like any other, and cannot pair: pair at home, once. The computer has to be on and AudioCrate running.
+
 ## The API (version 2)
 
 For other programs that want to speak it. HTTP, JSON, UTF-8. Every route but `/health` and `/pair` needs HTTP Basic with the
@@ -35,7 +50,7 @@ device id as the user and the token as the password, both from `/pair`.
 | Route | |
 |---|---|
 | `UDP <port> "AUDIOCRATE-SYNC?"` | Answered with `{"app":"audiocrate-sync","version":2,"name":"…","port":8745}` |
-| `GET /health` | `{"app","version","name","tracks","generation"}`, no login |
+| `GET /health` | `{"app","version","name","tracks","generation","away"}`, no login. `away` is the https address from the sync window, empty when there is none |
 | `POST /pair` | `{"code":"123456","device":"Pixel"}` gives `{"deviceId","token","name","version"}`; 403 for a wrong or spent code |
 | `GET /index.json` | `{"version","generation","tracks":[{"id","path","title","artist","album","albumArtist","genre","year","trackNo","durationMs","format","size","mtime","art"}]}`; `Last-Modified`, and `If-Modified-Since` answers 304 |
 | `GET /playlists.json` | `{"playlists":[{"name","sort","origin":"computer","tracks":[track ids]}]}`, same caching |

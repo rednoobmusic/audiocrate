@@ -1,5 +1,10 @@
 # AudioCrate changelog
 
+## 1.10.3 (2026-11-26)
+
+### Added
+- Sync with a phone from outside the home network. The sync window has an Address away from home field (an https address, for example a Cloudflare Tunnel or Tailscale pointing at this computer); paired phones take it over and use it when they are not on your network. A request that comes through a tunnel or proxy still needs a phone's login, cannot pair (pair once at home), and is marked private so nothing in between keeps a song or a list. docs/PHONE_SYNC.md has the two ways to get such an address.
+
 ## 1.10.2 (2026-11-13)
 
 ### Changed
