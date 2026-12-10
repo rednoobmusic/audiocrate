@@ -1,6 +1,6 @@
 # AudioCrate changelog
 
-## Unreleased
+## 1.11.0 (2026-12-09)
 
 ### Added
 - Lyrics come from eight sources instead of one: Binimum, YouLyPlus, Unison, LRCLIB, NetEase, Kugou, QQ Music and lyrics.ovh, all asked at once, with lyrics timed word by word preferred, then timed lines, then plain text. Lyrics that carry credits ("Lyrics by", "Composed by") have them cut. None of them needs an account.
