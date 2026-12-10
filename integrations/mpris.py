@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import hashlib
 import os
 from pathlib import Path
 
@@ -113,9 +114,33 @@ def _can_next(p: Player) -> bool:
     return p.index < 0 or p._next_queue_idx() >= 0
 
 
+_ART_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "audiocrate" / "mpris-art"
+_ART_KEEP = 40
+
+
+def _art_file(data: bytes) -> str | None:
+    """The cover the app is showing, as a file with an address. A media widget loads a picture
+    from its address and cannot read one out of an mp3 or a flac, so a cover that is embedded in
+    the track is written once, named by its content, and the folder keeps the latest few."""
+    ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".webp" if data[8:12] == b"WEBP" else ".jpg"
+    try:
+        _ART_DIR.mkdir(parents=True, exist_ok=True)
+        f = _ART_DIR / (hashlib.sha1(data).hexdigest()[:20] + ext)
+        if not f.exists():
+            tmp = f.with_name(f.name + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, f)
+            for old in sorted(_ART_DIR.glob("*"), key=lambda p: p.stat().st_mtime)[:-_ART_KEEP]:
+                old.unlink(missing_ok=True)
+        return f.as_uri()
+    except OSError:
+        return None
+
+
 def _cover_uri(path: Path) -> str | None:
-    """The folder cover, when that is what the app shows for this track. Looks only at
-    what the art code has already found; nothing is read or decoded here."""
+    """The cover the app shows for this track: the folder's picture when that is what it is,
+    else the one embedded in the file. Looks only at what the art code has already found;
+    nothing is read or decoded here (a small file is written for an embedded cover)."""
     try:
         key = (str(path), path.stat().st_mtime_ns)
         with _ART_LOCK:
@@ -123,6 +148,8 @@ def _cover_uri(path: Path) -> str | None:
             shown = _ART_CACHE.get(key)
         if pick is not None and shown is not None and len(shown) == pick.stat().st_size:
             return pick.as_uri()
+        if shown:
+            return _art_file(shown)
     except Exception:
         pass
     return None

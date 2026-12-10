@@ -375,7 +375,7 @@ class MainWindow(QMainWindow):
         self._convert_dlg = None
         self._disc_win = None
         self._tour           = None    # the open tour dialog, see show_tour
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures.thread import ThreadPoolExecutor
         self._palette_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="palette")
         # Created before _build_ui because _wire_settings configures it on startup.
         self._discord = DiscordRPCService(self._player, self)

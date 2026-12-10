@@ -178,6 +178,7 @@ class _AudioFeedWorker(QObject):
         self.sink_state = ""
         self._ur_at = 0.0
         self._dev_logged = ""
+        self._lent = None              # the video sound feeder that has the sink, or None
 
     def setup(self):
         """Runs once in the audio thread (connected to QThread.started)."""
@@ -193,25 +194,71 @@ class _AudioFeedWorker(QObject):
         else:
             log.info("audio thread: normal priority (real-time scheduling not permitted)")
 
-    def _open(self):
-        """Make the sink on the engine's output."""
+    def _open(self, dev=None):
+        """Make the sink on the engine's output, or on `dev`."""
         e = self._e
-        self._sink = QAudioSink(e._dev, e._fmt)
+        dev = dev if dev is not None and not dev.isNull() else e._dev
+        self._sink = QAudioSink(dev, e._fmt)
         self._sink.setVolume(1.0)   # volume is applied inside the DSP block
         # Room to queue more than usual when the machine is busy; how much is
         # actually kept queued is decided in DspEngine._feed_once.
         self._sink.setBufferSize(int(e._fmt.sampleRate() * _FRAME_BYTES * _SINK_MS / 1000))
         self._io = self._sink.start()
-        self._sink_dev = e._dev.id()
+        self._sink_dev = dev.id()
         self._corked = False
         self._draining = False
-        desc = e._dev.description()
+        desc = dev.description()
         _alog.log(logging.DEBUG if desc == self._dev_logged else logging.INFO,
                   "audio output %s, %d Hz, queue asked for %d ms", desc, e._fmt.sampleRate(), _SINK_MS)
         self._dev_logged = desc
 
+    def lend(self, who, dev, fmt):
+        """The sink for the sound of a video, so that a video plays through the one output the music uses and the
+        sound server shows one stream. Called on this thread by the video feeder. Opens the sink when there is none.
+        Returns (sink, io), or None when the video's sound has another format and needs a sink of its own."""
+        e = self._e
+        if fmt.sampleRate() != e._fmt.sampleRate() or fmt.channelCount() != e._fmt.channelCount():
+            return None
+        want = dev if dev is not None and not dev.isNull() else e._dev
+        if self._sink is not None and (self.failing or self._sink_dev != want.id()):
+            self.close_sink()
+        if self._sink is None:
+            self._open(want)
+        else:
+            self._draining = False
+            if self._corked:
+                self._sink.resume()
+                self._corked = False
+        if self._timer is not None:
+            self._timer.stop()
+        self._lent = who
+        return self._sink, self._io
+
+    def owns(self, who, sink) -> bool:
+        """`who` still has `sink`: it was not taken back by the engine, closed, or replaced."""
+        return self._lent is who and self._sink is sink and sink is not None
+
+    def take_back(self, who, sink, drain_ms: int, bad: bool = False):
+        """The video feeder is done with the sink. What it queued plays out; then the sink is parked when the output is
+        kept open and closed when it is not."""
+        if not self.owns(who, sink):
+            return
+        self._lent = None
+        if bad:
+            self.close_sink()
+        elif self.keep and not self.failing:
+            self._drain()
+        elif drain_ms > 0:
+            def late():
+                if self._lent is None and self._sink is sink:
+                    self.close_sink()
+            QTimer.singleShot(int(drain_ms), late)
+        else:
+            self.close_sink()
+
     def start_sink(self):
         e = self._e
+        self._lent = None
         reuse = self._sink is not None and self.keep and not self.failing and self._sink_dev == e._dev.id()
         if self._sink is not None and not reuse:
             self.close_sink()
@@ -255,6 +302,7 @@ class _AudioFeedWorker(QObject):
                 pass
         self._sink = None
         self._io = None
+        self._lent = None
         self._sink_dev = None
         self._corked = False
         self._draining = False
@@ -347,7 +395,7 @@ class _AudioFeedWorker(QObject):
 
     def _tick(self):
         e = self._e
-        if self._sink is None or self._io is None:
+        if self._sink is None or self._io is None or self._lent is not None:
             return
         try:
             if self._draining:
@@ -1641,6 +1689,16 @@ class DspEngine(QObject):
         pos_ms = self.position_ms
         frac = pos_ms / dur if dur > 0 else 0.0
         self.position_changed.emit(min(1.0, frac), pos_ms, dur)
+
+    @property
+    def audio_thread(self):
+        """The thread the sink lives on. The video sound feeder runs on it too, so it can use the same sink."""
+        return self._audio_thread
+
+    @property
+    def sink_hub(self):
+        """Where the video sound feeder gets the one sink of the app from (lend, owns, take_back)."""
+        return self._worker
 
     @property
     def volume(self) -> float:

@@ -231,7 +231,7 @@ def _probe_encode(exe: str, fmt: Format) -> bool:
 
 
 def _probe_all(exe: str, have: set) -> dict:
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures.thread import ThreadPoolExecutor
     cands = _candidates(have)
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(cands)))) as pool:
         ok = list(pool.map(lambda f: _probe_encode(exe, f), cands))

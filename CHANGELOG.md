@@ -1,5 +1,18 @@
 # AudioCrate changelog
 
+## Unreleased
+
+### Added
+- Lyrics come from eight sources instead of one: Binimum, YouLyPlus, Unison, LRCLIB, NetEase, Kugou, QQ Music and lyrics.ovh, all asked at once, with lyrics timed word by word preferred, then timed lines, then plain text. Lyrics that carry credits ("Lyrics by", "Composed by") have them cut. None of them needs an account.
+- The lyrics menu (right-click the Lyrics panel) has Search again, which now skips the saved copy, a line saying which source the lyrics came from, a Romanization switch that shows the sound of lines in other scripts under them (needs the Unidecode package), and a Timing control that lights the lines sooner or later for the song playing, in steps of 100 ms.
+- A cover that is stored inside the song file now also shows in the media widgets of the desktop (the media controls of KDE and GNOME), not only a cover.jpg in the folder. The picture is written once to a small cache folder that keeps the latest 40.
+
+### Fixed
+- The program did not start on Python 3.15: it stopped with "'lazy_import' object is not callable" when the window opened. The standard library's lazy imports are switched off at start, and the thread pools are imported from where they are defined.
+
+### Changed
+- A video plays through the same audio output as the music, so a patchbay such as Helvum shows one AudioCrate device instead of a second one that appeared and vanished with every video. With Keep the output open turned on, that one device also stays for the whole session, and wires drawn to it last.
+
 ## 1.10.3 (2026-11-26)
 
 ### Added

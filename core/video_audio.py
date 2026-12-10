@@ -422,13 +422,15 @@ class _Feeder(QObject):
     failed = Signal(str)
     faded = Signal()
 
-    def __init__(self, stage, fs: int, sink_factory, clock):
+    def __init__(self, stage, fs: int, sink_factory, clock, hub=None):
         super().__init__()
         self.stage = stage
         self.fs = fs
         self.core = SyncCore(fs)
         self.ring = _Ring(fs)
         self._make_sink = sink_factory
+        self._hub = hub             # the engine's feed worker, which lends its sink; None: make our own
+        self._shared = False        # the sink is the engine's
         self._clock = clock
         self._dev = None
         self._sink = None
@@ -488,7 +490,7 @@ class _Feeder(QObject):
         """A seek or another audio track: nothing that is queued belongs to the new sound."""
         self.core.reset()
         self.ring.clear()
-        if self._sink is not None:
+        if self._sink is not None and not self._shared:     # the shared sink is not emptied: that would close it, and the stream with it
             try:
                 self._sink.reset()
                 self._io = self._sink.start()
@@ -525,6 +527,10 @@ class _Feeder(QObject):
         sink, self._sink, self._io = self._sink, None, None
         if sink is None:
             return
+        if self._shared:
+            self._shared = False
+            self._hub.take_back(self, sink, drain_ms, self._dead)
+            return
 
         def stop():
             try:
@@ -539,7 +545,18 @@ class _Feeder(QObject):
 
     def _open(self) -> bool:
         if self._sink is not None:
-            return True
+            if not self._shared or self._hub.owns(self, self._sink):
+                return True
+            self._sink = self._io = None        # the engine closed it or took it back; it is not ours to stop
+            self._shared = False
+        if self._hub is not None:
+            got = self._hub.lend(self, self._dev, self._fmt)
+            if got is not None:
+                if got[1] is None:
+                    raise RuntimeError("the sound output did not start")
+                self._sink, self._io = got
+                self._shared = True
+                return True
         dev = self._dev if self._dev is not None else QMediaDevices.defaultAudioOutput()
         sink = self._make_sink(dev, self._fmt)
         sink.setVolume(1.0)
@@ -739,6 +756,7 @@ class VideoAudio(QObject):
         _unlock_disconnects(out)
         self.stage = stage
         self.enabled = True
+        self._own_sink = sink_factory
         self._sink_factory = sink_factory or _make_sink
         self._tap_factory = tap_factory
         self._clock = clock
@@ -755,6 +773,7 @@ class VideoAudio(QObject):
         self._dev = None
         self._feeder = None
         self._thread = None
+        self._thread_shared = False     # the thread is the engine's, and is not ours to stop
         self._tap = None
         self._t_play = None
         self._widget = None
@@ -800,11 +819,22 @@ class VideoAudio(QObject):
     def _ensure_worker(self):
         if self._thread is not None:
             return
-        f = _Feeder(self.stage, self.fs, self._sink_factory, self._clock)
-        th = QThread()
-        th.setObjectName("video-audio")
+        hub = th = None
+        if self._own_sink is None:          # the real sink: the one the music uses, on the thread it lives on
+            hub = getattr(self.stage, "sink_hub", None)
+            th = getattr(self.stage, "audio_thread", None) if hub is not None else None
+            if th is None:
+                hub = None
+        shared = th is not None
+        f = _Feeder(self.stage, self.fs, self._sink_factory, self._clock, hub)
+        if not shared:
+            th = QThread()
+            th.setObjectName("video-audio")
         f.moveToThread(th)
-        th.started.connect(f.setup)
+        if shared:
+            QMetaObject.invokeMethod(f, "setup", Qt.QueuedConnection)
+        else:
+            th.started.connect(f.setup)
         f.failed.connect(self._on_failed)
         f.faded.connect(self._finish_release)
         self._w_begin.connect(f.begin)
@@ -814,8 +844,9 @@ class VideoAudio(QObject):
         self._w_dev.connect(f.set_device)
         self._w_fade.connect(f.fade_out)
         self._w_keep.connect(f.keep_going)
-        th.start()
-        self._feeder, self._thread = f, th
+        if not shared:
+            th.start()
+        self._feeder, self._thread, self._thread_shared = f, th, shared
         f.level = self._level
         f.rate = self._rate
         f.extra_s = max(0, self._delay_ms) / 1000.0
@@ -1038,10 +1069,14 @@ class VideoAudio(QObject):
             self._pic.release()
         th, self._thread = self._thread, None
         if th is not None:
-            if self._feeder is not None:
+            if self._feeder is not None and th.isRunning():
                 QMetaObject.invokeMethod(self._feeder, "teardown", Qt.BlockingQueuedConnection)
-            th.quit()
-            th.wait(2000)
+            if self._thread_shared:
+                if self._feeder is not None:
+                    self._feeder.deleteLater()      # the engine's thread goes on, and a feeder left on it would still hear the signals
+            else:
+                th.quit()
+                th.wait(2000)
         self._feeder = None
 
     def stats(self) -> dict:

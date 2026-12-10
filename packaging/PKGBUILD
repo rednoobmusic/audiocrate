@@ -13,6 +13,7 @@ depends=('python' 'pyside6' 'python-numpy' 'python-scipy' 'python-mutagen'
          'python-pillow' 'ffmpeg')
 optdepends=('libgme: VGM/VGZ chiptune playback'
             'python-pypresence: Discord Rich Presence'
+            'python-unidecode: romanized lyrics'
             'yt-dlp: the Online panel'
             'deno: the JavaScript runtime yt-dlp needs for YouTube'
             'udisks2: mounting and ejecting drives in the Devices panel'

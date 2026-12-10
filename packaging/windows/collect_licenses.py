@@ -12,7 +12,7 @@ SPDX = Path("/usr/share/licenses/spdx")
 
 # distribution folder prefix -> name used in LICENSES
 PACKAGES = {
-    "numpy": "numpy", "scipy": "scipy", "pillow": "Pillow", "mutagen": "mutagen", "pypresence": "pypresence",
+    "numpy": "numpy", "scipy": "scipy", "pillow": "Pillow", "mutagen": "mutagen", "pypresence": "pypresence", "unidecode": "Unidecode",
     "pyinstaller": "PyInstaller", "pyinstaller_hooks_contrib": "PyInstaller-hooks",
 }
 

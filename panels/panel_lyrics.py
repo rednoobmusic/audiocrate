@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json
 import re
 import threading
 from bisect import bisect_right
@@ -6,13 +7,15 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QScrollArea, QSizePolicy,
-    QMenu, QSlider, QWidgetAction, QHBoxLayout,
+    QMenu, QSlider, QWidgetAction, QHBoxLayout, QToolButton,
 )
 from PySide6.QtCore import (
     Qt, QTimer, Signal, QPropertyAnimation, QEasingCurve, QRect,
 )
 from PySide6.QtGui  import QFont, QColor, QPainter, QFontMetrics
 
+import plat_paths
+import safe_write
 from player import Player
 from steady_label import SteadyLabel
 
@@ -25,6 +28,73 @@ except ImportError:
 
 _TS_RE   = re.compile(r'\[(\d{1,3}):(\d{2})(?:[.:](\d+))?\]')
 _META_RE = re.compile(r'^\[(?:ar|ti|al|by|offset|length|re|ve)\s*:', re.IGNORECASE)
+_WORD_RE = re.compile(r'<\d{1,3}:\d{2}(?:[.:]\d+)?>')      # the time before each word of word-timed lyrics
+_BY_RE   = re.compile(r'^\[by:([^\]]*)\]\r?\n')              # fetch() names its source on the first line
+_STEP_MS = 100
+_OFFSET_MAX = 5000
+_CREDIT = re.compile(
+    r"^\s*(lyrics?|words?|music|composed|composers?|composition|written|writers?|songwriters?|lyricists?|produced|producers?|"
+    r"production|executive producer|arranged|arrangements?|arrangers?|mixed|mixing|mastered|mastering|engineer(ed)?|recorded|"
+    r"recording|publish(er|ing)|label|vocals?|backing vocals?|guitars?|bass|drums|keys|keyboards?|programm(ed|ing)|strings|"
+    r"translat(ed|ion)|original|cover|isrc|op|sp|作词|作曲|编曲|制作人?|监制|混音|母带|录音|吉他|贝斯|鼓|和声|歌词|词|曲)"
+    r"\s*(by)?\s*[:：]", re.IGNORECASE)
+
+
+def _without_credits(lines: list[tuple[int, str]], title: str) -> list[tuple[int, str]]:
+    """Drops the credits that come in the lyrics themselves: "Title - Artist" first, then "Lyrics by: ...", "Composed by: ...",
+    and the same at the end. They are timed like lyrics and would be taken for the line being sung."""
+    if len(lines) < 6:
+        return lines
+
+    def head(i: int) -> bool:
+        t = lines[i][1]
+        return bool(_CREDIT.search(t)) or (i == 0 and bool(title) and title.lower() in t.lower() and " - " in t)
+    a = 0
+    while a < len(lines) - 3 and head(a):
+        a += 1
+    b = len(lines)
+    while b > a + 3 and _CREDIT.search(lines[b - 1][1]):
+        b -= 1
+    return lines[a:b]
+
+
+def _say(text: str) -> str:
+    """How a line in another script is said, in Latin letters ("" when it already is, or unidecode is not installed)."""
+    if not any(c.isalpha() and ord(c) > 0x24F for c in text):
+        return ""
+    try:
+        from unidecode import unidecode
+    except ImportError:
+        return ""
+    out = unidecode(text).strip()
+    return "" if out.lower() == text.lower() else out
+
+
+def _can_romanize() -> bool:
+    try:
+        import unidecode  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+_PREFS = plat_paths.config_dir() / "lyrics_prefs.json"
+
+
+def _load_prefs() -> dict:
+    try:
+        d = json.loads(_PREFS.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_prefs(d: dict) -> None:
+    try:
+        _PREFS.parent.mkdir(parents=True, exist_ok=True)
+        safe_write.write_text(_PREFS, json.dumps(d))
+    except Exception:
+        pass
 
 
 def _parse_lrc(text: str) -> list[tuple[int, str]]:
@@ -44,7 +114,7 @@ def _parse_lrc(text: str) -> list[tuple[int, str]]:
             last_end = m.end()
         if not timestamps:
             continue
-        lyric = raw[last_end:].strip()
+        lyric = _WORD_RE.sub("", raw[last_end:]).strip()
         if lyric:
             for ms in timestamps:
                 lines.append((ms, lyric))
@@ -180,6 +250,7 @@ class _LyricsCanvas(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._lines:      list[str]       = []
+        self._said:       list[str]       = []
         self._active:     int             = -1
         self._prev_active: int            = -1
         self._font_size:  int             = 18
@@ -195,8 +266,9 @@ class _LyricsCanvas(QWidget):
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._anim_tick)
 
-    def set_lines(self, lines: list[str], synced: bool):
+    def set_lines(self, lines: list[str], synced: bool, said: list[str] | None = None):
         self._lines      = lines
+        self._said       = said or [""] * len(lines)
         self._synced     = synced
         self._active     = -1
         self._prev_active = -1
@@ -286,13 +358,20 @@ class _LyricsCanvas(QWidget):
             size = self._cur_size(i)
             bold = (not self._synced) or (i == self._active)
             font = self._make_font(size, bold)
-            heights.append(self._text_height(txt, font, avail))
+            heights.append(self._text_height(txt, font, avail) + self._said_height(i, size, avail))
             y   += heights[-1] + _LINE_GAP
 
         self._row_tops = tops
         self._row_heights = heights
         self.setMinimumHeight(y + _PADDING_V)
         self.update()
+
+    def _said_font(self, size: float) -> QFont:
+        return self._make_font(size * 0.7, False)
+
+    def _said_height(self, i: int, size: float, avail: int) -> int:
+        """The romanized line under line i, with the space above it, or 0."""
+        return self._text_height(self._said[i], self._said_font(size), avail) + 2 if i < len(self._said) and self._said[i] else 0
 
     def _cur_size(self, i: int) -> float:
         if i < len(self._anim_states) and self._anim_states[i].cur_size > 0:
@@ -339,22 +418,24 @@ class _LyricsCanvas(QWidget):
             p.setPen(color)
             p.drawText(QRect(_PADDING_H, self._row_tops[i], avail, h),
                        Qt.TextWordWrap | Qt.AlignLeft, txt)
+            if i < len(self._said) and self._said[i]:
+                dim = QColor(color)
+                dim.setAlphaF(0.7)
+                p.setFont(self._said_font(size))
+                p.setPen(dim)
+                p.drawText(QRect(_PADDING_H, self._row_tops[i] + h + 2, avail, self._row_heights[i] - h - 2),
+                           Qt.TextWordWrap | Qt.AlignLeft, self._said[i])
 
         p.end()
 
     def row_center_y(self, idx: int) -> int:
         if not self._row_tops or not (0 <= idx < len(self._row_tops)):
             return 0
-        size  = self._cur_size(idx)
-        bold  = (not self._synced) or (idx == self._active)
-        font  = self._make_font(size, bold)
-        avail = max(1, self.width() - _PADDING_H * 2)
-        h     = self._text_height(self._lines[idx], font, avail)
-        return self._row_tops[idx] + h // 2
+        return self._row_tops[idx] + self._row_heights[idx] // 2
 
 
 class LyricsWidget(QWidget):
-    _lyrics_ready = Signal(list, object)   # (lines, error-string-or-None)
+    _lyrics_ready = Signal(list, object, str)   # (lines, error-string-or-None, name of the source)
 
     def __init__(self, player: Player, parent=None):
         super().__init__(parent)
@@ -363,6 +444,10 @@ class LyricsWidget(QWidget):
         self._cur_idx   = -2
         self._synced    = False
         self._font_size = 18
+        self._source    = ""
+        self._prefs     = _load_prefs()
+        self._roman     = bool(self._prefs.get("roman")) and _can_romanize()
+        self._offset_ms = 0                 # this song: positive lights the lines sooner
         self._build()
 
         self._lyrics_ready.connect(self._apply_lyrics)
@@ -374,13 +459,14 @@ class LyricsWidget(QWidget):
         dur = self._player.duration_ms
         if dur <= 0:
             return
-        ms = min(self._lines[idx][0] + 20, dur)             # a hair into the line, so the seek cannot land before it and light the line above
+        ms = max(0, min(self._lines[idx][0] - self._offset_ms + 20, dur))      # a hair into the line, so the seek cannot land before it and light the line above
         self._player.seek(ms / dur)
         self._on_position_changed(0.0, ms, dur)             # also moves the highlight while paused
 
     def _on_track_changed(self, track):
         self._cur_idx = -2
         self._cur_path = track.path
+        self._offset_ms = int(self._prefs.get("offsets", {}).get(str(track.path), 0))
         # clear the old track's lyrics right away and show an in-flight state, so
         # a slow fetch doesn't masquerade as "this song has no lyrics"
         self._scroll.hide()
@@ -391,7 +477,7 @@ class LyricsWidget(QWidget):
     def _on_position_changed(self, frac: float, pos_ms: int, dur_ms: int):
         if not self._lines or not self._synced:
             return
-        idx = _active_idx(self._lines, pos_ms)
+        idx = _active_idx(self._lines, pos_ms + self._offset_ms)
         if idx == self._cur_idx:
             return
         self._cur_idx = idx
@@ -428,8 +514,12 @@ class LyricsWidget(QWidget):
         self.customContextMenuRequested.connect(self._ctx_menu)
 
     def _ctx_menu(self, pos):
-        m   = QMenu(self)
-        wa  = QWidgetAction(m)
+        m = QMenu(self)
+        if self._source:
+            m.addAction(f"Lyrics from {self._source}").setEnabled(False)
+        m.addAction("Search again", self.retry_search)
+        m.addSeparator()
+
         row = QWidget()
         hl  = QHBoxLayout(row)
         hl.setContentsMargins(12, 6, 12, 6)
@@ -439,15 +529,69 @@ class LyricsWidget(QWidget):
         sl.setRange(10, 36)
         sl.setValue(self._font_size)
         sl.setFixedWidth(130)
-        sl.valueChanged.connect(lambda v: (lbl.setText(f"Font size: {v}pt"),
-                                           self._set_font_size(v)))
+        sl.valueChanged.connect(lambda v: (lbl.setText(f"Font size: {v}pt"), self._set_font_size(v)))
         hl.addWidget(lbl)
         hl.addWidget(sl)
+        wa = QWidgetAction(m)
         wa.setDefaultWidget(row)
         m.addAction(wa)
-        m.addSeparator()
-        m.addAction("Retry lyrics search", self.retry_search)
+
+        if _can_romanize():
+            rom = m.addAction("Romanization")
+            rom.setCheckable(True)
+            rom.setChecked(self._roman)
+            rom.setToolTip("Show romanized text under each line")
+            rom.toggled.connect(self._set_roman)
+
+        trow = QWidget()
+        tl   = QHBoxLayout(trow)
+        tl.setContentsMargins(12, 6, 12, 6)
+        name = QLabel("Timing")
+        name.setStyleSheet("min-width: 110px;")
+        val  = QToolButton()
+        val.setAutoRaise(True)
+        val.setFixedWidth(84)
+        val.setToolTip("Click to reset. Plus lights the lines sooner, minus later, for this song only.")
+
+        def show():
+            val.setText(f"{'+' if self._offset_ms > 0 else ''}{self._offset_ms} ms")
+        show()
+
+        def nudge(d: int):
+            self._set_offset(0 if d == 0 else self._offset_ms + d)
+            show()
+        less, more = QToolButton(), QToolButton()
+        less.setText("\u2212")
+        more.setText("+")
+        less.clicked.connect(lambda: nudge(-_STEP_MS))
+        more.clicked.connect(lambda: nudge(_STEP_MS))
+        val.clicked.connect(lambda: nudge(0))
+        for w in (name, less, val, more):
+            tl.addWidget(w)
+        ta = QWidgetAction(m)
+        ta.setDefaultWidget(trow)
+        m.addAction(ta)
         m.exec(self.mapToGlobal(pos))
+
+    def _set_roman(self, on: bool):
+        self._roman = bool(on)
+        self._prefs["roman"] = self._roman
+        _save_prefs(self._prefs)
+        if self._lines:
+            self._show_lines()
+
+    def _set_offset(self, ms: int):
+        self._offset_ms = max(-_OFFSET_MAX, min(_OFFSET_MAX, int(ms)))
+        offs = self._prefs.setdefault("offsets", {})
+        key = str(getattr(self, "_cur_path", ""))
+        offs.pop(key, None)
+        if self._offset_ms:
+            offs[key] = self._offset_ms                     # most recent last, so the oldest go first
+            while len(offs) > 500:
+                offs.pop(next(iter(offs)))
+        _save_prefs(self._prefs)
+        self._cur_idx = -2
+        self._on_position_changed(0.0, self._player.position_ms, self._player.duration_ms)
 
     def set_font_size(self, pt: int):
         self._font_size = pt
@@ -458,66 +602,81 @@ class LyricsWidget(QWidget):
     def _set_font_size(self, pt: int):
         self.set_font_size(pt)
 
-    def _load(self, path: Path):
-        result, err = _extract_lyrics(path), None
+    def _load(self, path: Path, fresh: bool = False):
+        result, err, source = ([], None, "") if fresh else (_extract_lyrics(path), None, "")
+        title = path.stem
         if not result:
-            result, err = self._fetch_online(path)
+            result, err, source, title = self._fetch_online(path, fresh)
         # drop stale results: a slow fetch for a track the user already skipped
         if _qt_valid(self) and path == getattr(self, "_cur_path", path):
-            self._lyrics_ready.emit(result, err)
+            self._lyrics_ready.emit(_without_credits(result, title), err, source)
 
-    def _fetch_online(self, path: Path) -> tuple[list, str | None]:
-        """Ask LRCLIB when there are no local or embedded lyrics (cached, runs on this worker).
-        Returns (lines, error) so offline reads differently from 'no lyrics'."""
+    def _fetch_online(self, path: Path, fresh: bool = False):
+        """Ask the online sources when there are no local or embedded lyrics (cached, runs on this worker).
+        Returns (lines, error, source, title) so offline reads differently from 'no lyrics'."""
+        title = path.stem
         try:
             import library_cache, lyrics_fetch
             t = library_cache.get_tags(path)
             raw = t.get("raw") or [""]
-            lrc, err = lyrics_fetch.fetch(raw[0], t.get("title", "") or path.stem,
-                                          t.get("album", ""), int(t.get("duration", 0) or 0),
-                                          also=(t.get("artist", ""), *t.get("artists", [])[:1]))
+            title = t.get("title", "") or title
+            lrc, err = lyrics_fetch.fetch(raw[0], title, t.get("album", ""), int(t.get("duration", 0) or 0),
+                                          also=(t.get("artist", ""), *t.get("artists", [])[:1]), fresh=fresh)
             if lrc:
+                by = _BY_RE.match(lrc)
+                if by:
+                    lrc = lrc[by.end():]
                 parsed = _parse_lrc(lrc)
-                return (parsed if parsed else [(0, lrc.strip())]), None
-            return [], err
+                return (parsed if parsed else [(0, lrc.strip())]), None, (by.group(1) if by else ""), title
+            return [], err, "", title
         except Exception:
-            return [], None
+            return [], None, "", title
 
     def retry_search(self):
-        """Look the current track up again, for example after the network came back."""
+        """Look the current track up again, for example after the network came back. The cache is skipped."""
         p = getattr(self, "_cur_path", None)
         if p is None:
             return
         self._scroll.hide()
         self._no_lyr.setText("Searching for lyrics…")
         self._no_lyr.show()
-        threading.Thread(target=self._load, args=(p,), daemon=True).start()
+        threading.Thread(target=self._load, args=(p, True), daemon=True).start()
 
-    def _apply_lyrics(self, lines: list, err=None):
+    def _apply_lyrics(self, lines: list, err=None, source: str = ""):
         self._lines   = lines
+        self._source  = source
         self._cur_idx = -2
 
         if not lines:
             self._scroll.hide()
             self._no_lyr.setText(
-                "Couldn't reach LRCLIB. Check your connection.\n(right-click, then Retry)"
+                "Couldn't reach the lyrics sources. Check your connection.\n(right-click, then Search again)"
                 if err == "network" else "No lyrics found")
             self._no_lyr.show()
             return
 
         self._synced = len(lines) > 1 or lines[0][0] > 0      # one line at 0:00 is plain text, but a first line at 0:00 is just a title line
-        self._canvas.set_font_size(self._font_size)
-        self._canvas.set_lines([txt for _, txt in lines], self._synced)
-        self._no_lyr.hide()
-        self._scroll.show()
+        self._show_lines()
         self._scroll.verticalScrollBar().setValue(0)
 
         if self._synced:
-            idx = _active_idx(lines, self._player.position_ms)
+            idx = _active_idx(lines, self._player.position_ms + self._offset_ms)
             self._cur_idx = idx
             self._canvas.set_active(idx)
             if idx >= 0:
                 self._scroll_to(idx, animate=False)
+
+    def _show_lines(self):
+        """Put the lines on the canvas, with their romanization under them when that is on."""
+        texts = [txt for _, txt in self._lines]
+        said = [_say(t) for t in texts] if self._roman else None
+        self._canvas.set_font_size(self._font_size)
+        self._canvas.set_lines(texts, self._synced, said)
+        self._no_lyr.hide()
+        self._scroll.show()
+        if self._cur_idx >= 0:
+            self._canvas.set_active(self._cur_idx)
+            self._scroll_to(self._cur_idx, animate=False)
 
     def _scroll_to(self, idx: int, animate: bool = True):
         self._canvas.set_active(idx)
