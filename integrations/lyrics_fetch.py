@@ -13,6 +13,7 @@ import hashlib
 import html
 import json
 import re
+import ssl
 import threading
 import time
 import urllib.error
@@ -39,6 +40,20 @@ def _q(s: str) -> str:
     return urllib.parse.quote(s, safe="")
 
 
+_ctx = None
+_ctx_lock = threading.Lock()
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """One context for every source. Building one per request reads the Windows certificate store each time, and eight
+    sources doing that at once crashed the Wine build."""
+    global _ctx
+    with _ctx_lock:
+        if _ctx is None:
+            _ctx = ssl.create_default_context()
+        return _ctx
+
+
 def _http(url: str, form: str | None = None, referer: str = "https://music.163.com", timeout: float = _TIMEOUT) -> str:
     """GET, or a form POST when `form` is given. A 404 is "not there", any other failure is raised as a network failure."""
     req = urllib.request.Request(url, headers={"User-Agent": _UA}, data=form.encode("utf-8") if form is not None else None)
@@ -47,7 +62,7 @@ def _http(url: str, form: str | None = None, referer: str = "https://music.163.c
     if form is not None:
         req.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as r:
             return r.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         if e.code == 404:
