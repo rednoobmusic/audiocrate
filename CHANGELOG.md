@@ -1,6 +1,6 @@
 # AudioCrate changelog
 
-## Unreleased
+## 1.11.1 (2026-12-24)
 
 ### Fixed
 - With the Normalizer on, every song waited in silence until the whole file had been decoded and measured. The result is now saved in the library database, so a song that has been measured before starts right away, also after a restart. While a song plays, the next three are measured in the background, except songs longer than 15 minutes. A song that has not been measured yet still waits, and so does every song while the equalizer is changing the sound.
