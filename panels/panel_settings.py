@@ -479,8 +479,11 @@ class SettingsWidget(QWidget):
         try:
             saved = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
             cfg.update({k: v for k, v in saved.items() if k in cfg})
+        except FileNotFoundError:
+            pass                    # the first start
         except Exception:
-            pass
+            from applog import log
+            log.warning("could not read settings.json, using the defaults", exc_info=True)
         return cfg
 
     def save(self):

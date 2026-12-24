@@ -48,6 +48,7 @@ _NG_FADE_S = 0.030              # the normalizer gain glides this long when it i
 _NG_EQ_FADE_S = 0.100           # and this long when the equalizer moved the peak the gain is aimed at
 _EQ_SETTLE_S = 0.25             # the equalizer must have stood still this long before a track is run through it again
 _LEVEL_CACHE_MAX = 256
+_WARM_MAX_S = 15 * 60           # a longer song is not measured ahead of time: decoded, it is hundreds of megabytes
 _OFF = "off"                    # what a gain taken while the normalizer is off is tagged with
 _ADAPT_FADE_MS = 30             # a new Enhance brightness for external audio is blended in over this long
 _TAIL_FLOOR = 10.0 ** (-90.0 / 20.0)   # a tail below this is silence (-90 dBFS)
@@ -89,6 +90,30 @@ def _level_cached(key) -> dict | None:
         if got is not None:
             _LEVEL_CACHE.move_to_end(key)
         return dict(got) if got is not None else None
+
+
+def _level_recall(key) -> dict | None:
+    """_level_cached, and what an earlier run of the program kept on disk. Reads the disk: not for the audio thread."""
+    got = _level_cached(key)
+    if got is None and key is not None:
+        try:
+            import library_cache
+            got = library_cache.get_level(*key)
+        except Exception:
+            _alog.warning("could not read a saved level", exc_info=True)
+        if got is not None:
+            _level_store(key, got)
+    return got
+
+
+def _level_keep(key, vals: dict) -> None:
+    """_level_store, and on disk, so that the song starts without a wait the next time."""
+    _level_store(key, vals)
+    try:
+        import library_cache
+        library_cache.put_level(*key, vals)
+    except Exception:
+        _alog.warning("could not save a level", exc_info=True)
 
 
 def _level_store(key, vals: dict) -> None:
@@ -520,6 +545,7 @@ class DspEngine(QObject):
         self._fed_gen = 0          # the generation whose last buffer was fed
         self._trim = False
         self._lvl = None            # _Level of the track being played, made once it is fully decoded
+        self._warming = False       # a thread is measuring songs ahead of time
         self._lvl_key = None        # what the level cache calls the file being decoded (None: not cached)
         self._lvl_lock = threading.Lock()
         self._ng = None             # the Track normalizer's gain as a ramp; None until the song's first block
@@ -599,7 +625,8 @@ class DspEngine(QObject):
             import library_cache
             self._dur_ms = int((library_cache.get_tags(path).get("duration") or 0.0) * 1000)
         except Exception:
-            pass
+            from applog import log
+            log.debug("no saved length for the song", exc_info=True)
         total = int(self._dur_ms / 1000 * _FS) if self._dur_ms else 0
         with self._lock:
             # Stored as int16 (half the RAM of float32). The small per-block reads in
@@ -711,7 +738,10 @@ class DspEngine(QObject):
             # The duration probe is slow (ffprobe alone could stall for up to 10 s), so it
             # runs here and not in load(), which would block the GUI on a track change.
             if gen == self._gen:
-                self._lvl_key = _level_key(path)
+                key = _level_key(path)
+                _level_recall(key)              # into memory, where the audio thread looks
+                if gen == self._gen:
+                    self._lvl_key = key
             if self._dur_ms == 0:
                 d = _duration_ms(path)
                 if gen == self._gen and d:
@@ -818,7 +848,8 @@ class DspEngine(QObject):
             try:
                 self._enh.set_adaptive(high_ratio(mono))
             except Exception:
-                pass
+                from applog import log
+                log.warning("measuring the brightness of a song failed", exc_info=True)
         except Exception:
             from applog import log
             log.exception("decode failed: %s", path)
@@ -1067,7 +1098,7 @@ class DspEngine(QObject):
                 v.update(got)
                 lvl.vals[sig] = v
                 if sig is None and lvl.key is not None:
-                    _level_store(lvl.key, v)
+                    _level_keep(lvl.key, v)
                 for old in [k for k in lvl.vals if k is not None and k != sig][:-3]:
                     lvl.vals.pop(old, None)                        # the newest few equalizer settings are enough
         except Exception:
@@ -1111,6 +1142,11 @@ class DspEngine(QObject):
         keep = None if self._ng is None else (self._ng.t, self._ng_sig)
         lvl = self._level()
         if lvl is None:
+            if keep is None and self._lvl_key is not None and self._eq_sig() is None:
+                # still decoding, but the song has been measured before: no need to hold its start
+                v = _level_cached(self._lvl_key)
+                if v is not None and (st.get("mode") != "Loudness" or "lufs" in v):
+                    return normalizer_gain(st, v["peak"], v.get("lufs")), None
             return keep
         self._lvl_kick(lvl)
         goal = self._goal(lvl, st, self._eq_sig())
@@ -1148,6 +1184,67 @@ class DspEngine(QObject):
             lvl.cancel.set()
         self._lvl_key = None
         self._ng, self._ng_sig = None, _OFF
+
+    def warm_levels(self, paths):
+        """Measures songs that are coming up, in the background, so that the normalizer does not hold their start. One at a
+        time and only while the song that was playing when this was called still is."""
+        if self._norm_settings() is None or self._warming:
+            return
+        self._warming = True
+        gen = self._gen
+        rate = _FS
+
+        def gone():
+            return gen != self._gen or rate != _FS
+
+        def run():
+            try:
+                for p in paths:
+                    if gone():
+                        return
+                    st, key = self._norm_settings(), _level_key(p)
+                    if st is None or key is None:
+                        continue
+                    loud = st.get("mode") == "Loudness"
+                    have = _level_recall(key)
+                    if have is not None and (not loud or "lufs" in have):
+                        continue
+                    pcm = self._decode_all(p, gone)
+                    got = measure_level(pcm, rate, None, 1.0, loud, gone) if pcm is not None else None
+                    if got is not None:
+                        _level_keep(key, {**(have or {}), **got})
+            except Exception:
+                _alog.warning("measuring songs ahead of time failed", exc_info=True)
+            finally:
+                self._warming = False
+        threading.Thread(target=run, name="dsp-warm", daemon=True).start()
+
+    @staticmethod
+    def _decode_all(path, gone):
+        """A whole file as the engine's int16 frames, or None when gone() said to stop, it is too long or it has no sound."""
+        from ffmpeg_util import ffmpeg_path
+        exe = ffmpeg_path()
+        if not exe:
+            return None
+        proc = subprocess.Popen([exe, "-i", str(path), "-f", "f32le", "-ar", str(_FS), "-ac", str(_CH), "-vn", "-"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **plat_proc.popen_kwargs(group=False))
+        parts, frames = [], 0
+        try:
+            while True:
+                data = proc.stdout.read(_FRAME_BYTES * 65536)      # a buffered pipe gives whole reads until the end
+                n = len(data) // _FRAME_BYTES
+                if n:
+                    x = np.frombuffer(data[:n * _FRAME_BYTES], dtype=np.float32).reshape(-1, _CH)
+                    parts.append(np.clip(x * 32767.0, -32768, 32767).astype(np.int16))
+                    frames += n
+                if gone() or frames > _WARM_MAX_S * _FS:
+                    return None
+                if len(data) < _FRAME_BYTES * 65536:
+                    return np.concatenate(parts) if parts else None
+        finally:
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
 
     def wait_for_level(self, timeout: float = 10.0) -> bool:
         """Blocks until the normalizer has what it needs of the song in the engine, or the timeout: for tests and tools,

@@ -514,7 +514,8 @@ class LibraryWidget(QWidget):
                     self._scan_progress.emit(f"Reading tags... {done:,} of {len(files):,}",
                                              done / len(files))
         except Exception:
-            pass
+            from applog import log
+            log.warning("reading library tags failed", exc_info=True)
         return files, LibData(files, meta, mtimes), _dir_counts(files), bad_folders
 
     def regroup(self):
@@ -702,7 +703,8 @@ class LibraryWidget(QWidget):
                     item.addChild(QTreeWidgetItem([_PLACEHOLDER]))
                     return
         except Exception:
-            pass
+            from applog import log
+            log.info("could not list a library folder", exc_info=True)
 
     def _on_expand(self, item: QTreeWidgetItem):
         if item.childCount() == 1 and item.child(0).text(0) == _PLACEHOLDER:
@@ -732,7 +734,8 @@ class LibraryWidget(QWidget):
                     child.setData(0, Qt.UserRole, e)
                     parent.addChild(child)
         except Exception:
-            pass
+            from applog import log
+            log.info("could not list a library folder", exc_info=True)
 
     def _tree_dbl_click(self, item: QTreeWidgetItem, _col: int):
         p = item.data(0, Qt.UserRole)
@@ -779,7 +782,8 @@ class LibraryWidget(QWidget):
                 if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
                     result.append(p)
         except Exception:
-            pass
+            from applog import log
+            log.info("could not list a library folder", exc_info=True)
         return result
 
     def _selected_paths(self) -> list[Path]:

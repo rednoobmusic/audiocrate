@@ -93,8 +93,10 @@ def load_config() -> dict:
     cfg: dict = {}
     try:
         cfg = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass                    # the first start
     except Exception:
-        pass
+        log.warning("could not read webremote.json, using the defaults", exc_info=True)
 
     dirty = False
     if not cfg.get("secret"):

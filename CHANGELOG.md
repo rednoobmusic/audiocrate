@@ -1,5 +1,14 @@
 # AudioCrate changelog
 
+## Unreleased
+
+### Fixed
+- With the Normalizer on, every song waited in silence until the whole file had been decoded and measured. The result is now saved in the library database, so a song that has been measured before starts right away, also after a restart. While a song plays, the next three are measured in the background, except songs longer than 15 minutes. A song that has not been measured yet still waits, and so does every song while the equalizer is changing the sound.
+
+### Changed
+- If the settings, the playlist, the window layout, the equalizer, the DSP chain, the play counts or the scrobble queue cannot be saved, the log says so. These errors used to be dropped.
+- The main window skips the events it has no use for, which takes some work off a song change.
+
 ## 1.11.0 (2026-12-09)
 
 ### Added

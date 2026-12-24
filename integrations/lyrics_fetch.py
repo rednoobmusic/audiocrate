@@ -470,5 +470,6 @@ def fetch(artist: str, title: str, album: str = "", duration: int = 0, also=(), 
             _CACHE_DIR.mkdir(parents=True, exist_ok=True)
             safe_write.write_text(timed if (_WORD_TIMED.search(body) or _is_timed(body)) and _fits(body, dur) else plain, lrc)
         except Exception:
-            pass
+            from applog import log
+            log.warning("could not save fetched lyrics", exc_info=True)
     return lrc, err

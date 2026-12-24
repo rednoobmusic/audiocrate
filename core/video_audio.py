@@ -1157,7 +1157,7 @@ class VideoAudio(QObject):
             self._detach_tap()
             self.media.setAudioOutput(self.out)
         except Exception:
-            pass
+            log.warning("switching a video to its own output failed", exc_info=True)
         if self._feeder is not None:
             self._w_halt.emit(0)
         if not self._noted:
@@ -1190,4 +1190,4 @@ class VideoAudio(QObject):
                     and self.media.hasAudio()):
                 self._give_back("no sound came from the video")
         except Exception:
-            pass
+            log.debug("reading the video clock failed", exc_info=True)

@@ -534,7 +534,8 @@ class FurPlayer(QObject):
                         if new_dev is not None:
                             dev = new_dev
                     except Exception:
-                        pass
+                        from applog import log
+                        log.warning("restarting the chiptune output failed", exc_info=True)
                 # the sink takes only what it has room for, so write until the block is in
                 written = 0
                 total = len(raw)

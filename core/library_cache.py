@@ -59,6 +59,11 @@ def _db() -> sqlite3.Connection:
             "  title TEXT, artist TEXT, album TEXT, duration REAL,"
             "  artists TEXT, albumartist TEXT)"
         )
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS levels ("
+            "  path TEXT, rate INTEGER, mtime_ns INTEGER, size INTEGER, peak REAL, lufs REAL, has_lufs INTEGER,"
+            "  PRIMARY KEY (path, rate))"
+        )
         _conn.commit()
     return _conn
 
@@ -268,3 +273,21 @@ def forget(path: Path):
             _db().commit()
     except Exception:
         pass
+
+
+def get_level(path: str, mtime_ns: int, size: int, rate: int) -> dict | None:
+    """The peak and loudness measured for a file the last time it was played, while the file is still the same one."""
+    with _lock:
+        row = _db().execute("SELECT mtime_ns, size, peak, lufs, has_lufs FROM levels WHERE path=? AND rate=?",
+                            (path, rate)).fetchone()
+    if row is None or row[0] != mtime_ns or row[1] != size:
+        return None
+    return {"peak": row[2], "lufs": row[3]} if row[4] else {"peak": row[2]}
+
+
+def put_level(path: str, mtime_ns: int, size: int, rate: int, vals: dict) -> None:
+    with _lock:
+        db = _db()
+        db.execute("INSERT OR REPLACE INTO levels VALUES (?,?,?,?,?,?,?)",
+                   (path, rate, mtime_ns, size, vals["peak"], vals.get("lufs"), int("lufs" in vals)))
+        db.commit()

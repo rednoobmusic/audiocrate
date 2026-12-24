@@ -488,7 +488,8 @@ class _PlaylistTab(PlaylistView):
                                      if f.is_file() and f.suffix.lower() in PLAYABLE_EXTS),
                                     key=lambda x: x.name.lower())
                 except Exception:
-                    pass
+                    from applog import log
+                    log.info("could not list a dropped folder", exc_info=True)
             self._walked.emit(files + found, target, after)
 
         threading.Thread(target=_walk, daemon=True).start()

@@ -699,7 +699,7 @@ class EqWidget(QWidget):
             _CFG_DIR.mkdir(parents=True, exist_ok=True)
             safe_write.write_text(_EQ_STATE, json.dumps(self._eq.to_dict(), indent=2))
         except Exception:
-            pass
+            log.warning("could not save the equalizer", exc_info=True)
 
     def _load_state(self):
         loaded = False
@@ -708,7 +708,7 @@ class EqWidget(QWidget):
                 self._eq.load_dict(json.loads(_EQ_STATE.read_text(encoding="utf-8")))
                 loaded = True
         except Exception:
-            pass
+            log.warning("could not read the saved equalizer", exc_info=True)
         if not loaded:
             self._set_defaults()   # nothing saved yet: flat, no bands
         self._apply_to_ui()

@@ -16,6 +16,8 @@ from PySide6.QtGui  import QColor, QPainter, QPainterPath, QAction
 import icon_font
 from video_view import make_video_widget
 
+_WATCHED = frozenset((QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.Polish, QEvent.Type.Show,
+                      QEvent.Type.KeyPress))       # what MainWindow.eventFilter looks at
 TURN_MS = 10          # how long one turn of the event loop styles panels for the art theme (see _restyle_panels)
 TURN_GAP_MS = 30      # and the pause after it, which is two frames of the visualizers
 FADE_MS = 280         # how long the painted widgets take to change colour with the art
@@ -479,6 +481,8 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         t = event.type()
+        if t not in _WATCHED:
+            return False            # nearly every event there is: this runs for all of them, in the whole program
         if t == QEvent.Type.MouseButtonPress:
             # A press while the last one never released, with a dock still holding the mouse:
             # the release was lost (a window that was recreated or moved by the compositor
@@ -696,7 +700,8 @@ class MainWindow(QMainWindow):
                                         artists=t.get("artists") or [])
                 self._play_stats.add_external(track, e["listenedMs"], e["counted"], e["at"])
             except Exception:
-                pass
+                from applog import log
+                log.warning("could not count a play from the phone", exc_info=True)
 
     def _convert_pick(self):
         exts = " ".join(f"*{e}" for e in sorted(PLAYABLE_EXTS))
@@ -2541,8 +2546,11 @@ class MainWindow(QMainWindow):
         except Exception: pass
         try: self._scrobbler.shutdown()
         except Exception: pass
-        try: self._play_stats.flush()
-        except Exception: pass
+        try:
+            self._play_stats.flush()
+        except Exception:
+            from applog import log
+            log.warning("could not save the play counts", exc_info=True)
 
         # Stop the real-time DSP engine (tears down QAudioSink + decode thread)
         try: self._player._dsp.stop()
@@ -2565,15 +2573,13 @@ class MainWindow(QMainWindow):
             try: dock.blockSignals(True)
             except Exception: pass
 
-        try: self._save_ui_state()
-        except Exception: pass
-        try: self._playlist.save_session()
-        except Exception: pass
-        try: self._settings.save()
-        except Exception: pass
-        try: self._eq_panel._save_state()   # flush EQ state even if debounce pending
-        except Exception: pass
-        try:
+        def close_dsp():
             self._dsp_save.stop()
-            self._dsp_chain.shutdown()      # writes dsp.json if anything changed since it was last written
-        except Exception: pass
+            self._dsp_chain.shutdown()          # writes dsp.json if anything changed since it was last written
+        for what, save in (("window layout", self._save_ui_state), ("playlist", self._playlist.save_session),
+                           ("settings", self._settings.save), ("equalizer", self._eq_panel._save_state), ("DSP chain", close_dsp)):
+            try:
+                save()
+            except Exception:
+                from applog import log
+                log.warning("could not save the %s", what, exc_info=True)

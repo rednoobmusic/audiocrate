@@ -105,7 +105,8 @@ class _AudioScrobblerService:
                 "username": self.username, "session_key": self.session_key,
             }))
         except Exception:
-            pass
+            from applog import log
+            log.warning("could not save the scrobbler sign-in", exc_info=True)
 
     def load_session(self):
         try:
@@ -259,7 +260,8 @@ class _ScrobbleCache:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             safe_write.write_text(self._path, json.dumps(self._items))
         except Exception:
-            pass
+            from applog import log
+            log.warning("could not save the scrobble queue", exc_info=True)
 
     def add(self, artist: str, title: str, album: str, timestamp: int, albumartist: str = ""):
         self._items.append({
@@ -450,7 +452,8 @@ class ScrobbleController(QObject):
                 except ScrobbleAuthError as e:
                     self._report_auth_failure(name, str(e))
                 except Exception:
-                    pass   # now-playing is best-effort; never queued/retried
+                    from applog import log
+                    log.debug("now playing was not sent", exc_info=True)  # now-playing is best-effort; never queued/retried
 
             threading.Thread(target=_work, daemon=True).start()
 

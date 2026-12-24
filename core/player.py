@@ -96,6 +96,7 @@ AUDIO_EXTS = (_FFMPEG_AUDIO_EXTS
 PLAYABLE_EXTS = AUDIO_EXTS | VIDEO_EXTS
 
 
+_WARM_AHEAD = 3             # how many coming songs are measured for the normalizer while one plays
 _PRELOAD_LEAD_S = 60        # the next song is decoded this many seconds before the current one ends
 
 
@@ -329,6 +330,12 @@ STREAMS: dict[Path, dict] = {}
 
 def register_stream(path: Path, url: str, title: str = "", artist: str = "", duration: float = 0.0) -> None:
     STREAMS[path] = {"url": url, "title": title, "artist": artist, "duration": duration}
+
+
+def _is_plain_audio(path: Path) -> bool:
+    """A file the DSP engine decodes itself: not a chiptune, a module or a video."""
+    ext = path.suffix.lower()
+    return not (ext in _GME_EXTS or ext in _FUR_EXTS or ext in VIDEO_EXTS or cli_render.supported(ext))
 
 
 def _tags(path: Path) -> dict:
@@ -1115,9 +1122,11 @@ class Player(QObject):
         if nxt < 0:
             self._dsp.clear_next()
             return
+        self._dsp.warm_levels([p for p in (self._queue[i].path for i in self.upcoming(_WARM_AHEAD))
+                               if _is_plain_audio(p)])
         t = self._queue[nxt]
         ext = t.path.suffix.lower()
-        if ext in _GME_EXTS or ext in _FUR_EXTS or ext in VIDEO_EXTS or cli_render.supported(ext):
+        if not _is_plain_audio(t.path):
             self._dsp.clear_next()   # can't gaplessly cross into non-engine formats
             return
         # The decoded song sits in memory until it plays, as large as the song is long. It is decoded a minute before it is
@@ -1209,7 +1218,8 @@ class Player(QObject):
                 try:
                     fn()
                 except Exception:
-                    pass
+                    from applog import log
+                    log.warning("a fade callback failed", exc_info=True)
                 finally:
                     self._chip_prefetching = False
 

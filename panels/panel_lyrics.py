@@ -94,7 +94,8 @@ def _save_prefs(d: dict) -> None:
         _PREFS.parent.mkdir(parents=True, exist_ok=True)
         safe_write.write_text(_PREFS, json.dumps(d))
     except Exception:
-        pass
+        from applog import log
+        log.warning("could not save the lyrics settings", exc_info=True)
 
 
 def _parse_lrc(text: str) -> list[tuple[int, str]]:
